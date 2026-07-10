@@ -1,0 +1,64 @@
+from __future__ import annotations
+
+from .core.config import load_config
+from .core.data import diagnose_data_connection
+from .core.device import get_device_status
+from .core.esim import esim_delete, esim_disable, esim_download, esim_enable, esim_info, esim_list
+from .core.sms import list_sms, send_sms
+
+
+def main() -> None:
+    try:
+        from mcp.server.fastmcp import FastMCP
+    except ImportError as exc:
+        raise SystemExit("Install with `pip install '.[mcp]'` to run the MCP server") from exc
+
+    mcp = FastMCP("EuiccBridge")
+    config = load_config()
+
+    @mcp.tool()
+    def get_device_status_tool() -> dict:
+        return get_device_status(config)
+
+    @mcp.tool()
+    def get_data_diagnosis(apn: str = "") -> dict:
+        return diagnose_data_connection(config, apn or None)
+
+    @mcp.tool()
+    def get_euicc_info() -> dict:
+        return esim_info(config)
+
+    @mcp.tool()
+    def list_esim_profiles() -> dict:
+        return esim_list(config)
+
+    @mcp.tool()
+    def download_esim_profile(activation_code: str, confirm: bool = False) -> dict:
+        return esim_download(activation_code, config, confirm=confirm)
+
+    @mcp.tool()
+    def enable_esim_profile(iccid: str, confirm: bool = False) -> dict:
+        return esim_enable(iccid, config, confirm=confirm)
+
+    @mcp.tool()
+    def disable_esim_profile(iccid: str, confirm: bool = False) -> dict:
+        return esim_disable(iccid, config, confirm=confirm)
+
+    @mcp.tool()
+    def delete_esim_profile(iccid: str, confirm: bool = False, force: bool = False) -> dict:
+        return esim_delete(iccid, config, confirm=confirm, force=force)
+
+    @mcp.tool()
+    def list_sms_tool() -> dict:
+        return list_sms(config)
+
+    @mcp.tool()
+    def send_sms_tool(number: str, text: str, confirm: bool = False) -> dict:
+        return send_sms(number, text, config, confirm=confirm)
+
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()
+

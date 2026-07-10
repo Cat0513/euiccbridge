@@ -1,0 +1,109 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from .core.config import load_config
+from .core.data import diagnose_data_connection, test_interface_connectivity
+from .core.device import get_device_status
+from .core.esim import esim_delete, esim_disable, esim_download, esim_enable, esim_info, esim_list
+from .core.security import SafetyError
+from .core.sms import list_sms, send_sms
+
+
+def print_result(result: dict, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0 if result.get("ok", True) else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="euiccbridge")
+    parser.add_argument("--config", help="Path to config.json")
+    sub = parser.add_subparsers(dest="area", required=True)
+
+    device = sub.add_parser("device")
+    device_sub = device.add_subparsers(dest="command", required=True)
+    device_status = device_sub.add_parser("status")
+    device_status.add_argument("--json", action="store_true")
+    device_status.add_argument("--no-redact", action="store_true")
+
+    esim = sub.add_parser("esim")
+    esim_sub = esim.add_subparsers(dest="command", required=True)
+    for name in ["info", "list"]:
+        p = esim_sub.add_parser(name)
+        p.add_argument("--json", action="store_true")
+    download = esim_sub.add_parser("download")
+    download.add_argument("--activation-code-stdin", action="store_true", required=True)
+    download.add_argument("--confirm", action="store_true")
+    download.add_argument("--json", action="store_true")
+    for name in ["enable", "disable", "delete"]:
+        p = esim_sub.add_parser(name)
+        p.add_argument("--iccid", required=True)
+        p.add_argument("--confirm", action="store_true")
+        p.add_argument("--json", action="store_true")
+        if name == "delete":
+            p.add_argument("--force", action="store_true")
+
+    sms = sub.add_parser("sms")
+    sms_sub = sms.add_subparsers(dest="command", required=True)
+    sms_list = sms_sub.add_parser("list")
+    sms_list.add_argument("--json", action="store_true")
+    sms_send = sms_sub.add_parser("send")
+    sms_send.add_argument("--to", required=True)
+    sms_send.add_argument("--text", required=True)
+    sms_send.add_argument("--confirm", action="store_true")
+    sms_send.add_argument("--json", action="store_true")
+
+    data = sub.add_parser("data")
+    data_sub = data.add_subparsers(dest="command", required=True)
+    diag = data_sub.add_parser("diagnose")
+    diag.add_argument("--apn")
+    diag.add_argument("--json", action="store_true")
+    test = data_sub.add_parser("test")
+    test.add_argument("--interface", required=True)
+    test.add_argument("--url", default="https://ifconfig.me")
+    test.add_argument("--json", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    config = load_config(args.config)
+    try:
+        if args.area == "device" and args.command == "status":
+            return print_result(get_device_status(config, redact=not args.no_redact), args.json)
+        if args.area == "esim":
+            if args.command == "info":
+                return print_result(esim_info(config), args.json)
+            if args.command == "list":
+                return print_result(esim_list(config), args.json)
+            if args.command == "download":
+                activation_code = sys.stdin.read().strip()
+                return print_result(esim_download(activation_code, config, confirm=args.confirm), args.json)
+            if args.command == "enable":
+                return print_result(esim_enable(args.iccid, config, confirm=args.confirm), args.json)
+            if args.command == "disable":
+                return print_result(esim_disable(args.iccid, config, confirm=args.confirm), args.json)
+            if args.command == "delete":
+                return print_result(esim_delete(args.iccid, config, confirm=args.confirm, force=args.force), args.json)
+        if args.area == "sms":
+            if args.command == "list":
+                return print_result(list_sms(config), args.json)
+            if args.command == "send":
+                return print_result(send_sms(args.to, args.text, config, confirm=args.confirm), args.json)
+        if args.area == "data":
+            if args.command == "diagnose":
+                return print_result(diagnose_data_connection(config, args.apn), args.json)
+            if args.command == "test":
+                return print_result(test_interface_connectivity(args.interface, args.url), args.json)
+    except SafetyError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+    parser.error("unhandled command")
+    return 2
+

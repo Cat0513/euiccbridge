@@ -1,0 +1,16 @@
+[project]
+name = "euiccbridge"
+version = "0.1.0"
+description = "Local-first open controller for eUICC/eSIM, SIM SMS, and cellular modem diagnostics."
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.27,<2"]
+
+[project.scripts]
+euiccbridge = "euiccbridge.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+

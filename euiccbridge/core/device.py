@@ -1,0 +1,232 @@
+from __future__ import annotations
+
+import os
+import re
+import select
+import termios
+import time
+from typing import Dict, List, Optional
+
+from .config import Config
+from .device_paths import discover_at_ports, discover_cellular_interfaces, discover_qmi_devices
+from .qmi import get_qmi_status
+from .runner import command_exists, run_command
+from .security import mask_identifier
+
+
+REG_STATE = {
+    "0": "not_registered",
+    "1": "registered_home",
+    "2": "searching",
+    "3": "registration_denied",
+    "4": "unknown",
+    "5": "registered_roaming",
+}
+
+
+def choose_at_port(config: Config) -> Optional[str]:
+    if config.at_port:
+        return config.at_port
+    ports = discover_at_ports()
+    for prefix in ("/dev/cu.usbmodem", "/dev/cu.usbserial"):
+        for port in ports:
+            if port.startswith(prefix):
+                return port
+    return ports[2] if len(ports) >= 3 else (ports[0] if ports else None)
+
+
+def _native_serial_at(at_port: str, command: str, timeout: int = 8) -> str:
+    fd = os.open(at_port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        attrs = termios.tcgetattr(fd)
+        attrs[0] = termios.IGNPAR
+        attrs[1] = 0
+        attrs[2] = termios.B115200 | termios.CS8 | termios.CLOCAL | termios.CREAD
+        attrs[3] = 0
+        attrs[4] = termios.B115200
+        attrs[5] = termios.B115200
+        attrs[6][termios.VMIN] = 0
+        attrs[6][termios.VTIME] = 0
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+        termios.tcflush(fd, termios.TCIOFLUSH)
+        os.write(fd, f"{command}\r".encode("ascii"))
+        deadline = time.time() + timeout
+        chunks = []
+        while time.time() < deadline:
+            readable, _, _ = select.select([fd], [], [], 0.25)
+            if not readable:
+                continue
+            try:
+                data = os.read(fd, 4096)
+            except BlockingIOError:
+                continue
+            if not data:
+                continue
+            chunks.append(data)
+            text = b"".join(chunks).decode("utf-8", errors="replace")
+            if "\nOK" in text or "\rOK" in text or "ERROR" in text:
+                return text
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    finally:
+        os.close(fd)
+
+
+def run_at(at_port: str, command: str, timeout: int = 8) -> str:
+    if command_exists("socat"):
+        if command_exists("timeout"):
+            result = run_command(
+                ["timeout", f"{timeout}s", "socat", "-", f"{at_port},crnl"],
+                input_text=f"{command}\r\n",
+                timeout=timeout + 3,
+            )
+        else:
+            result = run_command(["socat", "-", f"{at_port},crnl"], input_text=f"{command}\r\n", timeout=timeout)
+        return result.stdout + result.stderr
+    return _native_serial_at(at_port, command, timeout=timeout)
+
+
+def find_responsive_at_port(config: Config) -> Optional[str]:
+    if config.at_port:
+        return config.at_port
+    for port in discover_at_ports():
+        try:
+            response = run_at(port, "AT", timeout=3)
+        except OSError:
+            continue
+        if re.search(r"(^|\r|\n)OK(\r|\n|$)", response):
+            return port
+    return choose_at_port(config)
+
+
+def _first_match(pattern: str, text: str) -> Optional[str]:
+    match = re.search(pattern, text, re.MULTILINE)
+    return match.group(1).strip() if match else None
+
+
+def parse_iccid(text: str) -> Optional[str]:
+    value = _first_match(r"\+QCCID:\s*([0-9A-Fa-f]+)", text)
+    return value.rstrip("Ff") if value else None
+
+
+def parse_imsi(text: str) -> Optional[str]:
+    for line in text.splitlines():
+        line = line.strip()
+        if re.fullmatch(r"\d{14,16}", line):
+            return line
+    return None
+
+
+def parse_csq(text: str) -> dict:
+    value = _first_match(r"\+CSQ:\s*(\d+),(\d+)", text)
+    if not value:
+        m = re.search(r"\+CSQ:\s*(\d+),(\d+)", text)
+    else:
+        m = re.search(r"\+CSQ:\s*(\d+),(\d+)", text)
+    if not m:
+        return {"rssi_raw": None, "ber": None, "rssi_dbm": None}
+    raw = int(m.group(1))
+    dbm = None if raw == 99 else -113 + raw * 2
+    return {"rssi_raw": raw, "ber": int(m.group(2)), "rssi_dbm": dbm}
+
+
+def parse_registration(text: str, prefix: str = "CEREG") -> dict:
+    m = re.search(rf"\+{prefix}:\s*\d+,(\d+)", text)
+    if not m:
+        m = re.search(rf"\+{prefix}:\s*(\d+)", text)
+    code = m.group(1) if m else None
+    return {"code": code, "label": REG_STATE.get(code or "", "unknown")}
+
+
+def parse_qnwinfo(text: str) -> dict:
+    m = re.search(r'\+QNWINFO:\s*"([^"]+)","?([^",]+)"?,"([^"]+)",(\d+)', text)
+    if not m:
+        if "No Service" in text:
+            return {"service": "No Service"}
+        return {}
+    return {
+        "rat": m.group(1),
+        "operator": m.group(2),
+        "band": m.group(3),
+        "channel": int(m.group(4)),
+    }
+
+
+def parse_apn(text: str) -> Optional[str]:
+    m = re.search(r'\+CGDCONT:\s*1,"[^"]*","([^"]*)"', text)
+    return m.group(1) if m else None
+
+
+def parse_pdp_active(text: str) -> bool:
+    m = re.search(r"\+CGACT:\s*1,(\d+)", text)
+    return bool(m and m.group(1) == "1")
+
+
+def parse_pdp_address(text: str) -> Optional[str]:
+    m = re.search(r'\+CGPADDR:\s*1,"?([^,"\r\n]+)', text)
+    if not m:
+        return None
+    value = m.group(1)
+    return None if value == "0.0.0.0" else value
+
+
+def get_device_status(config: Optional[Config] = None, *, redact: bool = True) -> dict:
+    config = config or Config()
+    at_port = find_responsive_at_port(config)
+    qmi_devices = discover_qmi_devices()
+    interfaces = discover_cellular_interfaces()
+    status = {
+        "ok": True,
+        "at_port": at_port,
+        "qmi_devices": qmi_devices,
+        "interfaces": interfaces,
+        "sim": {},
+        "radio": {},
+        "data": {},
+        "qmi": {},
+        "raw_available": bool(at_port),
+    }
+    if not at_port:
+        status["ok"] = False
+        status["error"] = "no AT port found"
+        return status
+
+    outputs: Dict[str, str] = {}
+    for command in ["AT+QCCID", "AT+CIMI", "AT+CSQ", "AT+CEREG?", "AT+CREG?", "AT+CGREG?", "AT+COPS?", "AT+QNWINFO", "AT+CGDCONT?", "AT+CGACT?", "AT+CGPADDR"]:
+        try:
+            outputs[command] = run_at(at_port, command)
+        except OSError as exc:
+            status["ok"] = False
+            status["error"] = f"failed to open {at_port}: {exc}"
+            return status
+
+    combined_output = "\n".join(outputs.values())
+    if "Permission denied" in combined_output:
+        status["ok"] = False
+        status["error"] = f"permission denied opening {at_port}; run as root or add the user to the modem device group"
+        return status
+
+    if not any(output.strip() for output in outputs.values()):
+        status["ok"] = False
+        status["error"] = "AT port opened but no AT responses were received"
+        return status
+
+    iccid = parse_iccid(outputs["AT+QCCID"])
+    imsi = parse_imsi(outputs["AT+CIMI"])
+    status["sim"] = {
+        "iccid": mask_identifier(iccid) if redact else iccid,
+        "imsi": mask_identifier(imsi) if redact else imsi,
+    }
+    status["radio"] = {
+        "signal": parse_csq(outputs["AT+CSQ"]),
+        "eps_registration": parse_registration(outputs["AT+CEREG?"], "CEREG"),
+        "cs_registration": parse_registration(outputs["AT+CREG?"], "CREG"),
+        "gprs_registration": parse_registration(outputs["AT+CGREG?"], "CGREG"),
+        "network": parse_qnwinfo(outputs["AT+QNWINFO"]),
+    }
+    status["data"] = {
+        "apn": parse_apn(outputs["AT+CGDCONT?"]),
+        "pdp_active": parse_pdp_active(outputs["AT+CGACT?"]),
+        "pdp_address": parse_pdp_address(outputs["AT+CGPADDR"]),
+    }
+    status["qmi"] = get_qmi_status(config, redact=redact)
+    return status
