@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+import os
+from typing import Optional
+
+from .config import Config
+from .device import find_responsive_at_port
+from .device_paths import discover_at_ports, discover_qmi_devices
+from .qmi import discover_working_qmi_device
+from .runner import command_exists, run_command
+
+
+def _check(name: str, status: str, detail: str, hint: Optional[str] = None) -> dict:
+    return {"check": name, "status": status, "detail": detail, "hint": hint}
+
+
+def _check_at_port(config: Config) -> dict:
+    ports = discover_at_ports()
+    if not ports:
+        return _check("at_port", "fail", "no AT-capable serial ports found", "check USB passthrough / device connection")
+    at_port = find_responsive_at_port(config)
+    if not at_port:
+        return _check(
+            "at_port", "fail", f"found ports {ports} but none responded to AT", "check permissions, or pin at_port in config"
+        )
+    if not (os.access(at_port, os.R_OK) and os.access(at_port, os.W_OK)):
+        return _check(
+            "at_port", "warn", f"{at_port} responded but is not fully read/write accessible",
+            "run as root or add the user to the dialout group",
+        )
+    return _check("at_port", "pass", f"{at_port} responded to AT")
+
+
+def _check_qmi(config: Config) -> dict:
+    devices = discover_qmi_devices()
+    if not devices:
+        return _check("qmi_device", "fail", "no /dev/cdc-wdm* devices found", "check USB passthrough / QMI kernel driver")
+    working = config.qmi_device or discover_working_qmi_device(config)
+    if not working:
+        return _check(
+            "qmi_device", "fail", f"found {devices} but none responded via qmicli",
+            "check permissions, or pin qmi_device in config",
+        )
+    return _check("qmi_device", "pass", f"{working} responded via qmicli")
+
+
+def _check_qmicli() -> dict:
+    if not command_exists("qmicli"):
+        return _check("qmicli", "fail", "qmicli not found on PATH", "install libqmi-utils (Debian) or the equivalent package")
+    return _check("qmicli", "pass", "qmicli present")
+
+
+def _check_lpac(config: Config) -> dict:
+    if not command_exists(config.lpac_path):
+        return _check(
+            "lpac", "fail", f"lpac not found at '{config.lpac_path}'", "install lpac or set lpac_path in config"
+        )
+    return _check("lpac", "pass", f"lpac present at '{config.lpac_path}'")
+
+
+def _check_lpac_backend(config: Config, lpac_present: bool) -> dict:
+    if not lpac_present:
+        return _check("lpac_backend", "warn", "skipped: lpac not found", "fix the lpac check above first")
+    from .esim import _lpac_args, _run_lpac  # local import: avoid a hard dependency for callers that only want device/QMI checks
+
+    result = _run_lpac(config, _lpac_args(config, "info"))
+    if not result.ok:
+        detail = f"lpac chip info failed: {result.stderr.strip()[:200] or result.stdout.strip()[:200]}"
+        return _check("lpac_backend", "fail", detail, "check LPAC_APDU/QMI device config, or permissions")
+    return _check("lpac_backend", "pass", "lpac chip info succeeded (read-only)")
+
+
+def _check_permissions() -> dict:
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return _check("permissions", "pass", "running as root")
+    return _check(
+        "permissions", "warn", "not running as root",
+        "AT/QMI device access commonly requires root or dialout group membership",
+    )
+
+
+def _check_vohive() -> dict:
+    result = run_command(["systemctl", "is-active", "vohive"], timeout=5)
+    if result.stdout.strip() == "active":
+        return _check("vohive", "warn", "vohive.service is active", "stop it before eSIM write operations (systemctl stop vohive)")
+    return _check("vohive", "pass", "vohive.service is not active")
+
+
+def run_doctor(config: Optional[Config] = None) -> dict:
+    config = config or Config()
+    lpac_check = _check_lpac(config)
+    checks = [
+        _check_at_port(config),
+        _check_qmi(config),
+        _check_qmicli(),
+        lpac_check,
+        _check_lpac_backend(config, lpac_present=lpac_check["status"] == "pass"),
+        _check_permissions(),
+        _check_vohive(),
+    ]
+    ok = all(c["status"] != "fail" for c in checks)
+    return {"ok": ok, "checks": checks}

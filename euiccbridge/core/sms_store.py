@@ -38,6 +38,10 @@ def _connect(db_path: str) -> sqlite3.Connection:
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
+    # WAL: one writer (sms_sync) and multiple readers (CLI, sms_notify, and
+    # any future direct-SQLite consumer) shouldn't block each other.
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(SCHEMA)
     return conn
 
@@ -70,15 +74,38 @@ def insert_outgoing(db_path: str, number: str, text: str, status: str, part_coun
         conn.close()
 
 
-def query_messages(db_path: str, *, limit: int = 50, direction: Optional[str] = None) -> List[dict]:
+def query_messages(
+    db_path: str,
+    *,
+    limit: int = 50,
+    direction: Optional[str] = None,
+    since_id: Optional[int] = None,
+) -> List[dict]:
+    """List messages.
+
+    Plain calls (since_id=None) return newest-first, for humans reading
+    `sms list`. Cursor calls (since_id set) return oldest-first starting
+    right after the cursor, so a caller can process them in order and safely
+    advance its cursor to the last id it actually handled -- never skipping
+    one, even if more than `limit` are pending.
+    """
     conn = _connect(db_path)
     try:
         sql = "SELECT * FROM sms_messages"
+        conditions = []
         params: list = []
         if direction:
-            sql += " WHERE direction = ?"
+            conditions.append("direction = ?")
             params.append(direction)
-        sql += " ORDER BY ingested_at DESC, id DESC LIMIT ?"
+        if since_id is not None:
+            conditions.append("id > ?")
+            params.append(since_id)
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
+        if since_id is not None:
+            sql += " ORDER BY id ASC LIMIT ?"
+        else:
+            sql += " ORDER BY ingested_at DESC, id DESC LIMIT ?"
         params.append(limit)
         rows = conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]

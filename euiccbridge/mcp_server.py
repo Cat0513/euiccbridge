@@ -3,7 +3,8 @@ from __future__ import annotations
 from .core.config import add_sms_allowlist_number, list_sms_allowlist, load_config, remove_sms_allowlist_number
 from .core.data import diagnose_data_connection
 from .core.device import get_device_status
-from .core.esim import esim_delete, esim_disable, esim_download, esim_enable, esim_info, esim_list
+from .core.doctor import run_doctor
+from .core.esim import esim_delete, esim_disable, esim_download, esim_enable, esim_info, esim_list, esim_switch
 from .core.sms import list_sms, send_sms, sms_sync
 
 
@@ -17,6 +18,10 @@ def main() -> None:
     config = load_config()
 
     @mcp.tool()
+    def doctor_tool() -> dict:
+        return run_doctor(config)
+
+    @mcp.tool()
     def get_device_status_tool() -> dict:
         return get_device_status(config)
 
@@ -25,12 +30,12 @@ def main() -> None:
         return diagnose_data_connection(config, apn or None)
 
     @mcp.tool()
-    def get_euicc_info() -> dict:
-        return esim_info(config)
+    def get_euicc_info(reveal: bool = False) -> dict:
+        return esim_info(config, reveal=reveal)
 
     @mcp.tool()
-    def list_esim_profiles() -> dict:
-        return esim_list(config)
+    def list_esim_profiles(reveal: bool = False) -> dict:
+        return esim_list(config, reveal=reveal)
 
     @mcp.tool()
     def download_esim_profile(activation_code: str, confirm: bool = False) -> dict:
@@ -45,12 +50,16 @@ def main() -> None:
         return esim_disable(iccid, config, confirm=confirm)
 
     @mcp.tool()
+    def switch_esim_profile(iccid: str, confirm: bool = False) -> dict:
+        return esim_switch(iccid, config, confirm=confirm)
+
+    @mcp.tool()
     def delete_esim_profile(iccid: str, confirm: bool = False, force: bool = False) -> dict:
         return esim_delete(iccid, config, confirm=confirm, force=force)
 
     @mcp.tool()
-    def list_sms_tool(sync: bool = True, reveal: bool = False) -> dict:
-        return list_sms(config, sync=sync, reveal=reveal)
+    def list_sms_tool(sync: bool = True, reveal: bool = False, since_id: int | None = None) -> dict:
+        return list_sms(config, sync=sync, reveal=reveal, since_id=since_id)
 
     @mcp.tool()
     def sync_sms_tool() -> dict:

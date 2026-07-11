@@ -23,6 +23,12 @@ class Config:
     sms_daily_limit: int = 5
     sms_storage: str = "ME"
     sms_db_path: str = "/var/lib/euiccbridge/sms.db"
+    # Documents the interval euiccbridge-sms-sync.timer is deployed with
+    # (scripts/euiccbridge-sms-sync.timer). Not read by the CLI at runtime --
+    # systemd timers are static units -- but kept here as the single source
+    # of truth for what that value should be, e.g. for a future `doctor`
+    # check that the deployed timer matches.
+    sms_poll_interval_seconds: int = 30
     audit_path: str = "/var/lib/euiccbridge/audit.jsonl"
     lpac_path: str = "lpac"
     lpac_apdu: str = "qmi"

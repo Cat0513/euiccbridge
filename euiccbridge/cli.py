@@ -7,7 +7,8 @@ import sys
 from .core.config import add_sms_allowlist_number, list_sms_allowlist, load_config, remove_sms_allowlist_number
 from .core.data import diagnose_data_connection, test_interface_connectivity
 from .core.device import get_device_status
-from .core.esim import esim_delete, esim_disable, esim_download, esim_enable, esim_info, esim_list
+from .core.doctor import run_doctor
+from .core.esim import esim_delete, esim_disable, esim_download, esim_enable, esim_info, esim_list, esim_switch
 from .core.security import SafetyError
 from .core.sms import list_sms, send_sms, sms_sync
 
@@ -20,10 +21,23 @@ def print_result(result: dict, as_json: bool) -> int:
     return 0 if result.get("ok", True) else 1
 
 
+def _print_lpac_progress_line(line: str) -> None:
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        print(f"[lpac] {line}", file=sys.stderr)
+        return
+    payload = obj.get("payload", {})
+    print(f"[lpac] {obj.get('type', '?')}: {payload.get('message', '')} {payload.get('data', '')}".rstrip(), file=sys.stderr)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="euiccbridge")
     parser.add_argument("--config", help="Path to config.json")
     sub = parser.add_subparsers(dest="area", required=True)
+
+    doctor = sub.add_parser("doctor")
+    doctor.add_argument("--json", action="store_true")
 
     device = sub.add_parser("device")
     device_sub = device.add_subparsers(dest="command", required=True)
@@ -36,11 +50,13 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ["info", "list"]:
         p = esim_sub.add_parser(name)
         p.add_argument("--json", action="store_true")
+        p.add_argument("--reveal", action="store_true", help="show unmasked EID/ICCID instead of redacted output")
     download = esim_sub.add_parser("download")
     download.add_argument("--activation-code-stdin", action="store_true", required=True)
     download.add_argument("--confirm", action="store_true")
     download.add_argument("--json", action="store_true")
-    for name in ["enable", "disable", "delete"]:
+    download.add_argument("-v", "--verbose", action="store_true", help="print each lpac progress line to stderr as it happens")
+    for name in ["enable", "disable", "delete", "switch"]:
         p = esim_sub.add_parser(name)
         p.add_argument("--iccid", required=True)
         p.add_argument("--confirm", action="store_true")
@@ -54,6 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     sms_list.add_argument("--json", action="store_true")
     sms_list.add_argument("--no-sync", action="store_true", help="read the local store only, skip pulling new messages off the modem")
     sms_list.add_argument("--reveal", action="store_true", help="show unmasked numbers and SMS text instead of redacted output")
+    sms_list.add_argument("--since-id", type=int, default=None, help="only return messages with id greater than this (oldest-first, for cursor-based polling)")
     sms_sync_parser = sms_sub.add_parser("sync")
     sms_sync_parser.add_argument("--json", action="store_true")
     sms_allowlist = sms_sub.add_parser("allowlist")
@@ -86,25 +103,33 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     config = load_config(args.config)
     try:
+        if args.area == "doctor":
+            return print_result(run_doctor(config), args.json)
         if args.area == "device" and args.command == "status":
             return print_result(get_device_status(config, redact=not args.no_redact), args.json)
         if args.area == "esim":
             if args.command == "info":
-                return print_result(esim_info(config), args.json)
+                return print_result(esim_info(config, reveal=args.reveal), args.json)
             if args.command == "list":
-                return print_result(esim_list(config), args.json)
+                return print_result(esim_list(config, reveal=args.reveal), args.json)
             if args.command == "download":
-                activation_code = sys.stdin.read().strip()
-                return print_result(esim_download(activation_code, config, confirm=args.confirm), args.json)
+                print("Paste activation code (LPA:1$...) and press Enter:", file=sys.stderr)
+                activation_code = sys.stdin.readline().strip()
+                on_progress = _print_lpac_progress_line if args.verbose else None
+                return print_result(
+                    esim_download(activation_code, config, confirm=args.confirm, on_progress=on_progress), args.json
+                )
             if args.command == "enable":
                 return print_result(esim_enable(args.iccid, config, confirm=args.confirm), args.json)
             if args.command == "disable":
                 return print_result(esim_disable(args.iccid, config, confirm=args.confirm), args.json)
+            if args.command == "switch":
+                return print_result(esim_switch(args.iccid, config, confirm=args.confirm), args.json)
             if args.command == "delete":
                 return print_result(esim_delete(args.iccid, config, confirm=args.confirm, force=args.force), args.json)
         if args.area == "sms":
             if args.command == "list":
-                return print_result(list_sms(config, sync=not args.no_sync, reveal=args.reveal), args.json)
+                return print_result(list_sms(config, sync=not args.no_sync, reveal=args.reveal, since_id=args.since_id), args.json)
             if args.command == "sync":
                 return print_result(sms_sync(config), args.json)
             if args.command == "allowlist":

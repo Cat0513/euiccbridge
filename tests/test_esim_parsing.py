@@ -77,6 +77,18 @@ class EsimInfoParsingTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("stdout", result)
 
+    @patch("euiccbridge.core.esim._run_lpac")
+    def test_esim_info_reveal_shows_unmasked_eid(self, mock_run_lpac):
+        mock_run_lpac.return_value = _ok_result(CHIP_INFO_STDOUT)
+        result = esim_info(Config(), reveal=True)
+        self.assertEqual(result["eid"], "89000000000000000000000000003333")
+
+    @patch("euiccbridge.core.esim._run_lpac")
+    def test_esim_info_default_still_masks_eid(self, mock_run_lpac):
+        mock_run_lpac.return_value = _ok_result(CHIP_INFO_STDOUT)
+        result = esim_info(Config())
+        self.assertEqual(result["eid"], "****************************3333")
+
 
 class EsimListParsingTests(unittest.TestCase):
     @patch("euiccbridge.core.esim._run_lpac")
@@ -136,6 +148,19 @@ class EsimListParsingTests(unittest.TestCase):
         result = esim_list(Config())
         self.assertTrue(result["ok"])
         self.assertEqual(len(result["profiles"]), 2)
+
+    @patch("euiccbridge.core.esim._run_lpac")
+    def test_esim_list_reveal_shows_unmasked_iccid(self, mock_run_lpac):
+        mock_run_lpac.return_value = _ok_result(PROFILE_LIST_STDOUT)
+        result = esim_list(Config(), reveal=True)
+        self.assertEqual(result["profiles"][0]["iccid"], "8900000000000001111")
+        self.assertEqual(result["profiles"][1]["iccid"], "8900000000000002222")
+
+    @patch("euiccbridge.core.esim._run_lpac")
+    def test_esim_list_default_still_masks_iccid(self, mock_run_lpac):
+        mock_run_lpac.return_value = _ok_result(PROFILE_LIST_STDOUT)
+        result = esim_list(Config())
+        self.assertEqual(result["profiles"][0]["iccid"], "***************1111")
 
 
 if __name__ == "__main__":

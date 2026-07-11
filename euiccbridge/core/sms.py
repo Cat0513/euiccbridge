@@ -134,7 +134,14 @@ def sms_sync(config: Optional[Config] = None) -> dict:
     return {"ok": True, "ingested": ingested, "pending_on_modem": len(entries) - sum(len(i["indexes"]) for i in ready)}
 
 
-def list_sms(config: Optional[Config] = None, *, sync: bool = True, limit: int = 50, reveal: bool = False) -> dict:
+def list_sms(
+    config: Optional[Config] = None,
+    *,
+    sync: bool = True,
+    limit: int = 50,
+    reveal: bool = False,
+    since_id: Optional[int] = None,
+) -> dict:
     config = config or Config()
     sync_result = None
     if sync:
@@ -142,7 +149,7 @@ def list_sms(config: Optional[Config] = None, *, sync: bool = True, limit: int =
         if not sync_result.get("ok"):
             return sync_result
 
-    rows = sms_store.query_messages(config.sms_db_path, limit=limit)
+    rows = sms_store.query_messages(config.sms_db_path, limit=limit, since_id=since_id)
     if reveal:
         audit_event("sms.list", "revealed", {"count": len(rows)}, config.audit_path)
     messages = [

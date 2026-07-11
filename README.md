@@ -161,7 +161,12 @@ Current validated hardware/software:
 - Controller: Debian 13 VM.
 - Modem: DJI/Baiwang/Quectel EC25/EG25-class USB modem, USB ID `2c7c:0125`.
 - eUICC: Eastcompeace eUICC with GSMA RSP2 Root CI1 certificate.
-- Active Profile during validation: `giffgaff`, roaming on China Mobile.
+- Profiles on this eUICC: `giffgaff` (originally active, now disabled),
+  `BillionConnect`/Trip-branded (downloaded via `esim download`,
+  `global.toprsp.com` SM-DP+; currently active after `esim switch`).
+  `ESIM_ACCESS_CARRIER` (the original disabled travel-data profile) was
+  deleted via `esim delete` once confirmed no longer needed — real-hardware
+  validation of the last untested eSIM write operation.
 - VoHive: stopped and disabled for EuiccBridge mainline development.
 
 Validated Linux paths were auto-discovered by EuiccBridge:
@@ -255,63 +260,223 @@ Implemented and verified:
     is now backed by a SQLite count instead of scanning the audit log.
   - CLI/MCP: added `sms sync` (both); `sms list` gained `--no-sync`
     (`sync_sms_tool`/`list_sms_tool(sync=...)` on the MCP side).
-  - Real-hardware validation (read path only so far): `sms sync`/`sms list`
-    run cleanly against the actual modem in PDU mode with an empty mailbox;
-    `device status`/`esim info`/`esim list` re-verified unaffected by the PDU
-    mode switch and the (since-removed) `ModemManager` detour.
+  - Real-hardware validation, both directions, confirmed:
+    - **Send**: `sms send --confirm` verified on real hardware for both an
+      ASCII and a Chinese-text message to `+852...`. Modem confirmed
+      `+CMGS:`, both messages arrived correctly, and the local store recorded
+      `direction: out, status: sent`. Note: this is a real carrier
+      transaction — giffgaff's own "text was charged from your credit
+      balance" confirmation SMS (see below) independently confirmed a real
+      cost was incurred, not just a modem-side success response.
+    - **Receive**: validated for real without needing a manual test text —
+      giffgaff's own automated service messages (short code `749709`)
+      arrived and synced correctly, including a real 2-part concatenated
+      message (303 chars) that was correctly reassembled via the UDH
+      concat-header logic. This is stronger evidence than our own synthetic
+      test fixtures since it's real carrier-generated PDU data.
+  - `sms allowlist` CLI/MCP commands (`list`/`add`/`remove` in
+    `core/config.py`): mutate the `sms_allowed_numbers` field of whichever
+    config file `load_config` would read (or create one at the default path
+    if none exists yet), preserving all other fields. Idempotent, audited.
+    No more hand-editing the JSON config file to test a new number.
+  - `sms list --reveal`: opt-in flag (CLI/MCP) to show unmasked number/text
+    instead of the default `REDACTED` output, matching the "future debug
+    flag" pattern already used for `lpac` raw output. Logged via
+    `audit_event` when used. Default behavior (redacted) is unchanged.
+  - `sms list --since-id <id>`: cursor-based incremental read. Unlike the
+    default (newest-first, for humans), `--since-id` returns oldest-first
+    starting right after the cursor, and even under `--limit` truncation the
+    caller can safely advance its cursor to the last id it actually
+    processed without ever skipping a message.
+  - `scripts/sms_notify.py`: reference notification dispatcher, deliberately
+    **not** part of the `euiccbridge` package (it's policy/orchestration,
+    not a capability — the CLI stays "an entrypoint, not the business logic
+    layer" per the Architecture section). Polls via
+    `euiccbridge sms list --no-sync --reveal --since-id ... --json` (the
+    stable CLI JSON contract, not direct SQLite access), dispatches each new
+    message to a configured `webhook_url` (POST) and/or `hook_command`
+    (message JSON piped to stdin), and persists its own cursor file
+    (separate from the core SQLite schema — that state belongs to the
+    consumer, not the library). On a hook failure it stops the batch and
+    does not advance the cursor past the failed message, so nothing is ever
+    skipped, only retried. Real (non-mocked) end-to-end smoke-tested on the
+    VM: `hook_command` writing to a local file, dispatched 4 backlogged
+    messages correctly, second run correctly found nothing new.
+  - `scripts/euiccbridge-sms-sync.service` + `.timer`: systemd units that
+    run `euiccbridge sms sync` every 30s (`Config.sms_poll_interval_seconds`
+    is the documented single source of truth for that interval, though
+    systemd timers are static units so it has to be kept in sync by hand
+    for now). Deployed and validated on the VM: 5+ consecutive cycles,
+    ~31s apart, all exit 0, no `vohive`/port-contention issues.
+  - `core/sms_store.py` now runs SQLite in **WAL mode**
+    (`PRAGMA journal_mode=WAL` + `synchronous=NORMAL`) so the sync timer
+    (one writer) doesn't block concurrent readers (CLI, `sms_notify`, or a
+    future direct-SQLite consumer). Confirmed on the VM: a manual
+    `PRAGMA journal_mode=WAL` momentarily raced the running timer's own
+    connection and silently no-opped (SQLite's documented behavior when a
+    concurrent connection is present) before succeeding on a retry — a live
+    demonstration of exactly the multi-process contention WAL is meant to
+    handle.
+  - Design decision, not yet built: a Go-based consumer (e.g. a future web
+    API) was discussed. Two viable paths — call the CLI JSON contract via
+    subprocess (stable interface, small process-spawn cost, requires Python
+    + `euiccbridge` alongside the Go binary) vs. read `sms.db` directly with
+    a Go SQLite driver (no Python dependency, lower latency, but couples to
+    the still-evolving schema; WAL mode above makes this safe re: locking).
+    No decision made — deferred until there's an actual Go consumer to build
+    against.
+- `doctor` command (`core/doctor.py`): read-only pre-flight checks — AT port
+  found+responsive+rw-accessible, QMI device found+responsive, `qmicli`
+  present, `lpac` present, `lpac` backend actually works (a real read-only
+  `chip info` call, not just a binary-exists check), running as root or not,
+  and `vohive.service` active or not. Returns one pass/fail/warn result per
+  check plus an overall `ok`; CLI exit code is non-zero if anything failed.
+  7 unit tests (all-pass, missing lpac, missing QMI device,
+  permission-denied AT port, lpac backend failure, vohive-active-is-a-warn-
+  not-a-fail). All 7 checks passed against the real VM.
+- eSIM `enable`/`disable` real-hardware validation: switched the eUICC
+  between the two existing Profiles (`giffgaff` ↔ `ESIM_ACCESS_CARRIER`) and
+  back, using only enable/disable (deliberately never `delete`, since
+  `delete` is far less reversible and neither profile is disposable right
+  now). Confirmed:
+  - `lpac`/eUICC-applet-level state is reliably correct and round-trips
+    cleanly — `esim list` accurately reflected the switch both ways.
+  - **`device status`'s `sim.iccid` (read via `AT+QCCID`) does not refresh
+    after a Profile switch** — it kept reporting the pre-switch ICCID
+    throughout. After a switch, trust `esim list`'s `state` field, not
+    `device status`, for "which Profile is actually active." Unclear
+    whether a baseband refresh (`AT+CFUN=0`/`1`) would fix this; not tested.
+  - Two claims from the first pass of this test turned out to be
+    unsupported and were retracted: (a) `qmi.home_network` showing "O2 - UK"
+    was *not* solid evidence of the switch taking effect, since giffgaff
+    itself rides on O2 UK's network as an MVNO — no pre-switch baseline was
+    captured to compare against; (b) `packet_service: disconnected` was
+    observed after the switch but with no pre-switch baseline either (the
+    user had already stopped actively using the data connection before
+    testing began), so it can't be attributed to the switch specifically.
+    Lesson for next time: capture a `device status` baseline *before*
+    changing eUICC state, not just before/after `esim list`.
+  - `esim download` and `esim delete` remain unvalidated: `download` needs a
+    disposable activation code the user has to source; `delete` is being
+    deliberately deferred indefinitely unless a genuinely disposable Profile
+    becomes available to test it on (never on `giffgaff`).
+- `data diagnose`/`data test` (`core/data.py`) validated — 13 unit tests
+  (each finding type + healthy case + `test_interface_connectivity`
+  success/failure), then run for real against the VM. This surfaced a real
+  bug, not just a coverage gap: `diagnose_data_connection` reported
+  `ok: true` (modem-reported PDP active with an IP) while the actual Linux
+  interface `wwp0s3u3i4` was `state DOWN` with no IP/route at all
+  (`ip addr`/`ip route`/`ping -I` all confirmed it — unrelated to the eSIM
+  switch test above, this interface has apparently never been brought up at
+  the OS level on this VM). Fixed by adding an OS-level check
+  (`_interface_operstate`, reads `/sys/class/net/<iface>/operstate`) that
+  produces a new `interface_down`/`no_interface_found` finding when the
+  modem-reported state and the OS-reported state disagree — purely a local
+  file read, no traffic. 3 new tests added for this specifically; all 10
+  original findings/tests kept their exact prior assertions unchanged (only
+  their fixtures gained a mocked "interface is up" so the new check doesn't
+  interfere with what they're isolating). Re-run against the VM after the
+  fix: correctly reports `ok: false, findings: ["interface_down"]` now.
+  **Actually bringing the interface up and confirming real public
+  connectivity was deliberately not done** — the user's call: once a
+  metered/roaming interface has a real route, both the explicit `curl` test
+  and unrelated background OS traffic could consume real (roaming) data, the
+  same class of cost risk as SMS sending. `data test`'s success path stays
+  real-hardware-unverified for that reason, parked alongside `esim
+  download`/`delete`.
 
 Current verified commands:
 
 ```bash
 python3 -m unittest discover -s tests
+python3 -m euiccbridge doctor --json
 python3 -m euiccbridge device status --json
 python3 -m euiccbridge esim info --json
 python3 -m euiccbridge esim list --json
+python3 -m euiccbridge esim enable --iccid <iccid> --confirm --json
+python3 -m euiccbridge esim disable --iccid <iccid> --confirm --json
+python3 -m euiccbridge data diagnose --apn mobile.o2.co.uk --json
 python3 -m euiccbridge sms sync --json
 python3 -m euiccbridge sms list --json
+python3 -m euiccbridge sms list --reveal --since-id 0 --json
+python3 -m euiccbridge sms allowlist list --json
+python3 -m euiccbridge sms allowlist add --number "+8613800138000" --json
+python3 -m euiccbridge sms send --to "+8613800138000" --text "hi" --confirm --json
+python3 scripts/sms_notify.py scripts/sms_notify.config.example.json
 ```
 
 ## Current Task
 
-The current task is real-hardware validation of `sms send` (the write path).
-Everything up to this point (PDU build, segmentation, store, allowlist,
-confirm, daily limit) is implemented and unit-tested, but has not been
-exercised against the real modem — unlike `sms sync`/`sms list`, sending
-transmits a real SMS with a real (roaming) carrier cost, so it needs explicit
-user go-ahead on target number and content before each real run.
+**v1 Scope is now fully covered**, including `esim delete` (real-hardware
+validated: deleted the no-longer-needed `ESIM_ACCESS_CARRIER` Profile,
+`iccid` ending `...5785`, `ok: true`, `esim list` dropped from 3 Profiles to
+2). The only remaining gap is `data test`'s live public-connectivity path,
+parked on real-world roaming cost (see below) — everything else in v1 Scope
+is both unit-tested and real-hardware validated.
 
-Acceptance criteria:
+- `esim download` real-hardware resolution: two free/test SM-DP+ servers
+  (Google's official Android eSIM test profile at `prod.smdp-plus.rsp.goog`,
+  and a second unrelated test provider at `rsp.opencode.com`) both failed
+  with DNS resolution returning bogus RFC 2544 benchmarking-range IPs
+  (`198.18.0.0/15`) from this network — confirmed via DoH cross-checks
+  against Cloudflare/Google resolvers, so it's network-path DNS injection,
+  not a resolver misconfiguration or a problem with either activation code.
+  This affected two unrelated providers, so it looks like a systemic
+  restriction on this network for eSIM/RSP-related domains generically, not
+  something specific to Google. **Root cause never fully chased down**
+  (`lpac` links directly against `libcurl.so.4`, so curl-CLI-only env vars
+  like `CURL_CA_BUNDLE` don't help; `SSL_CERT_FILE` was the next thing to
+  try but wasn't reached) — the user instead bought a real commercial eSIM
+  (`global.toprsp.com` SM-DP+, "BillionConnect"/Trip-branded travel data
+  profile) and that download **succeeded immediately**, no network
+  workaround needed. So: free Google/opencode.com test profiles are blocked
+  on this network specifically; real commercial SM-DP+ providers are not.
+  If a free test profile is needed again, expect to hit the same DNS
+  injection wall and revisit the `SSL_CERT_FILE` idea then.
+- `esim download` UX fixes (`core/esim.py`, `cli.py`), driven directly by
+  how confusing the original flow was in practice:
+  - CLI now prints a visible stderr prompt and reads a single line
+    (`sys.stdin.readline()`) instead of blocking silently until EOF — paste
+    + Enter, no more wondering whether a Ctrl+D registered.
+  - `esim download -v/--verbose`: streams each `lpac` progress line to
+    stderr as it happens instead of only showing one JSON blob at the end.
+    Implemented via `_run_lpac_streaming` (`subprocess.Popen`, line-by-line
+    read, `stderr=STDOUT` to avoid a two-pipe deadlock) — this is genuinely
+    what surfaced the much more specific `curl_easy_perform() failed: SSL
+    connect error` message for the `rsp.opencode.com` attempt above, versus
+    the opaque "Execution Failed" the non-verbose path gave for the first
+    (Google) attempt. 5 unit tests (line-by-line callback, no-callback
+    passthrough, stdin write, timeout+kill, missing binary), plus a
+    real-hardware smoke test of the streaming plumbing itself.
+- `esim switch --iccid <iccid>` (`core/esim.py`, `cli.py`, MCP): one-step
+  convenience wrapper — looks up whichever Profile is currently enabled via
+  an internal unmasked list call, disables it if different from the target,
+  then enables the target. Replaces the previous two-command
+  disable-then-enable dance (used manually, twice, earlier this cycle).
+  No-ops cleanly if the target is already enabled; fails cleanly (without
+  side effects) if the target ICCID isn't found or if disabling the current
+  Profile fails partway through. 7 unit tests. Real-hardware validated: used
+  to switch from `giffgaff` to the newly-downloaded `BillionConnect`
+  Profile.
+- `esim info`/`esim list --reveal`: same opt-in unmask pattern as
+  `sms list --reveal` (audited when used, redacted by default), added
+  specifically because `esim switch --iccid` needs a full ICCID and there
+  was previously no supported way to get one short of a raw `lpac profile
+  list` call outside the CLI. 4 new unit tests, real-hardware validated.
+- `data test`'s actual public-connectivity success path — bringing
+  `wwp0s3u3i4` up would let it (and possibly unrelated background traffic)
+  consume real roaming data; deliberately not attempted. Still parked.
 
-- `python3 -m euiccbridge sms send --to <number> --text <text> --confirm --json`
-  returns `ok: true` with a modem-confirmed `+CMGS:`.
-- Content arrives correctly on the receiving phone, for both a plain-ASCII
-  test and a Chinese-text test (validates UCS2 round-trips through a real
-  carrier, not just our own encode/decode).
-- The sent message shows up in the local SQLite store with `direction: out`,
-  `status: sent`.
-- `vohive.service` and `ModemManager` remain inactive/disabled throughout;
-  `device status`/`esim info` still work unaffected afterward.
-
-Once this is verified, move on to the `doctor` command described below.
+No single forced "next task" right now. Candidates from Upcoming Tasks
+below, roughly by how self-contained they are: SMS keepalive scheduling
+(all the pieces already exist), install/dependency docs, `uqmi` OpenWrt
+backend, the self-use single-card proxy, Web API. Needs a decision on
+priority before picking one up.
 
 ## Upcoming Tasks
 
 Near-term:
 
-- `doctor` command that checks whether the host is ready to run EuiccBridge,
-  so setup problems are diagnosed before a user runs a write operation:
-  - AT port availability (found, and readable/writable).
-  - QMI availability (`/dev/cdc-wdm*` present, and responsive).
-  - `qmicli` presence.
-  - `lpac` presence at the configured `lpac_path`.
-  - `lpac` APDU backend support (QMI backend responds).
-  - Device permissions (current user can access the discovered AT/QMI paths,
-    or root is required).
-  - Acceptance: `python3 -m euiccbridge doctor --json` returns one
-    structured result per check (pass/fail/warn + remediation hint), works
-    with both auto-discovered and pinned config, non-zero exit if any check
-    fails, no write operations triggered, unit tests cover missing `lpac`,
-    missing QMI device, permission-denied AT port.
 - Add a debug flag to `esim info`/`esim list` that can include the raw `lpac`
   payload for troubleshooting (structured parsing already omits it by
   default).
@@ -322,16 +487,25 @@ Near-term:
 - Add permission guidance for running as root versus adding the user to
   `dialout` or equivalent device groups.
 
-SMS follow-ups (after real-hardware send is verified):
+SMS follow-ups:
 
-- Add scheduled keepalive SMS (v1.1 roadmap item).
+- Add scheduled keepalive SMS (v1.1 roadmap item) — the pieces
+  (`sms send`, allowlist, daily limit, real-hardware send validation) are
+  all now in place; this is mostly "call `sms send` on a schedule with a
+  fixed message" plus deciding the schedule/target.
 - Optional GSM 7-bit *encode* path for outgoing SMS (currently UCS2-only by
   design; would extend single-segment length from 70 to 160 chars for
   pure-ASCII content, at the cost of a from-scratch 7-bit alphabet encoder
   that needs its own correctness bar).
-- `+CMTI` unsolicited-notification handling for near-real-time incoming SMS,
-  instead of poll-only `sms sync` (would matter for auto-reply/forwarding
-  features; not needed for the current CLI-driven usage).
+- `+CMTI` unsolicited-notification handling for near-real-time incoming SMS.
+  Deliberately not done: it needs a persistent process holding the AT port
+  open (a different execution model than every other one-shot command in
+  this project) and AT port arbitration against the other on-demand
+  commands. The 30s `sms sync` timer + `sms_notify` combination above covers
+  the "notify downstream systems" need at a fraction of the complexity;
+  `+CMTI` is only worth it if sub-30s latency becomes an actual requirement.
+- Decide/build the Go-consumer path (CLI subprocess vs. direct SQLite read)
+  once there's a real Go consumer to build against — see the note above.
 
 Self-use single-card proxy (deferred until after SMS/doctor/eSIM-write work):
 
@@ -394,6 +568,18 @@ Longer-term:
 
 - Hardcoded device paths should only be used when multiple modems are present
   or auto-discovery selects the wrong device.
+- `sms_allowed_numbers` can be managed without hand-editing the config file:
+  `euiccbridge sms allowlist add/remove/list --number <number> --json`.
+- Scheduled SMS sync is deployed on the VM via
+  `scripts/euiccbridge-sms-sync.service` + `.timer` (copy both to
+  `/etc/systemd/system/`, `systemctl daemon-reload`,
+  `systemctl enable --now euiccbridge-sms-sync.timer`). Runs
+  `euiccbridge sms sync` every 30s; adjust `OnUnitActiveSec` in the `.timer`
+  file to match `sms_poll_interval_seconds` if that config value changes.
+- `scripts/sms_notify.py` is a separate, optional consumer (not installed by
+  the timer above) — see `scripts/sms_notify.config.example.json` for its
+  config shape. Point `hook_command`/`webhook_url` at a local target only;
+  it runs with `--reveal`, so it forwards real numbers/text.
 
 ## Example Config
 
@@ -425,6 +611,9 @@ Pinned config for multi-device or debugging:
   "lpac_at_device": "/dev/ttyUSB2",
   "sms_allowed_numbers": ["10086"],
   "sms_daily_limit": 5,
+  "sms_storage": "ME",
+  "sms_db_path": "/var/lib/euiccbridge/sms.db",
+  "sms_poll_interval_seconds": 30,
   "auto_process_notifications": true,
   "lpac_commands": {
     "info": ["chip", "info"],

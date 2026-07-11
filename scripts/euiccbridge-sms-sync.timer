@@ -1,0 +1,10 @@
+[Unit]
+Description=Run euiccbridge-sms-sync.service every 30s (must match Config.sms_poll_interval_seconds)
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

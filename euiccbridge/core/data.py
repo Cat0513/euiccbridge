@@ -7,6 +7,21 @@ from .device import get_device_status
 from .runner import run_command
 
 
+def _interface_operstate(interface: str) -> Optional[str]:
+    """Read the OS-level link state for `interface`, or None if unreadable.
+
+    This exists because the modem can report a PDP session as active with an
+    IP (AT+CGACT/AT+CGPADDR) while the Linux network interface itself was
+    never brought up -- the modem-side and OS-side states can disagree, and
+    only checking the modem side gives a false "healthy" reading.
+    """
+    try:
+        with open(f"/sys/class/net/{interface}/operstate", "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
 def diagnose_data_connection(config: Optional[Config] = None, apn: Optional[str] = None) -> dict:
     status = get_device_status(config)
     diagnosis = {
@@ -32,6 +47,12 @@ def diagnose_data_connection(config: Optional[Config] = None, apn: Optional[str]
         diagnosis["findings"].append("pdp_inactive")
     if not status["data"].get("pdp_address"):
         diagnosis["findings"].append("no_pdp_ip")
+
+    interfaces = status.get("interfaces") or []
+    if not interfaces:
+        diagnosis["findings"].append("no_interface_found")
+    elif not any(_interface_operstate(iface) == "up" for iface in interfaces):
+        diagnosis["findings"].append("interface_down")
 
     diagnosis["ok"] = not diagnosis["findings"]
     if diagnosis["findings"]:

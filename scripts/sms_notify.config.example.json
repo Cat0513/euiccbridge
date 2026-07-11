@@ -1,0 +1,6 @@
+{
+  "cursor_path": "/var/lib/euiccbridge/notify.cursor",
+  "euiccbridge_config": "/opt/euiccbridge/config.json",
+  "webhook_url": "https://example.com/hooks/sms",
+  "hook_command": "/opt/euiccbridge/hooks/on_sms.sh"
+}

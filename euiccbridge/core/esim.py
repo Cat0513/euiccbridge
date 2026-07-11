@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, Optional, Sequence
+import subprocess
+from typing import Any, Callable, Optional, Sequence
 
 from .config import Config
 from .device import find_responsive_at_port
 from .qmi import discover_working_qmi_device
 from .runner import CommandResult, run_command
-from .security import SafetyError, mask_identifier, require_confirm
+from .security import SafetyError, audit_event, mask_identifier, require_confirm
 
 
 DEFAULT_LPAC_COMMANDS = {
@@ -28,7 +29,7 @@ def _ensure_vohive_not_active() -> None:
         raise SafetyError("vohive.service is active; stop it before eSIM write operations")
 
 
-def _run_lpac(config: Config, args: Sequence[str], *, input_text: Optional[str] = None) -> CommandResult:
+def _lpac_env(config: Config) -> dict:
     env = os.environ.copy()
     env["LPAC_APDU"] = config.lpac_apdu
     env["LPAC_HTTP"] = config.lpac_http
@@ -38,7 +39,66 @@ def _run_lpac(config: Config, args: Sequence[str], *, input_text: Optional[str] 
         env["LPAC_APDU_QMI_DEVICE"] = qmi_device
     if at_device:
         env["LPAC_APDU_AT_DEVICE"] = at_device
-    return run_command([config.lpac_path, *args], input_text=input_text, timeout=180, env=env)
+    return env
+
+
+def _run_lpac(config: Config, args: Sequence[str], *, input_text: Optional[str] = None) -> CommandResult:
+    return run_command([config.lpac_path, *args], input_text=input_text, timeout=180, env=_lpac_env(config))
+
+
+def _run_lpac_streaming(
+    config: Config,
+    args: Sequence[str],
+    *,
+    input_text: Optional[str] = None,
+    on_line: Optional[Callable[[str], None]] = None,
+    timeout: int = 180,
+) -> CommandResult:
+    """Like _run_lpac, but calls on_line(line) as each stdout line arrives
+    instead of only returning output after the process exits. lpac emits one
+    JSON object per line (progress updates, then a final result), so this
+    lets a caller show real-time progress for long-running operations like
+    profile download. stderr is merged into stdout to avoid a two-pipe
+    deadlock; lpac's actual errors show up as JSON lines on stdout anyway."""
+    full_args = [config.lpac_path, *args]
+    try:
+        proc = subprocess.Popen(
+            full_args,
+            stdin=subprocess.PIPE if input_text is not None else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=_lpac_env(config),
+        )
+    except FileNotFoundError as exc:
+        return CommandResult(args=full_args, returncode=127, stdout="", stderr=str(exc))
+
+    if input_text is not None:
+        proc.stdin.write(input_text)
+        proc.stdin.close()
+
+    lines = []
+    for line in proc.stdout:
+        line = line.rstrip("\n")
+        lines.append(line)
+        if on_line:
+            on_line(line)
+
+    try:
+        proc.wait(timeout=timeout)
+        timed_out = False
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        timed_out = True
+
+    return CommandResult(
+        args=full_args,
+        returncode=proc.returncode if not timed_out else 124,
+        stdout="\n".join(lines) + ("\n" if lines else ""),
+        stderr="",
+        timed_out=timed_out,
+    )
 
 
 def _lpac(config: Config, args: Sequence[str], *, input_text: Optional[str] = None) -> dict:
@@ -70,12 +130,13 @@ def _last_lpac_payload(stdout: str) -> Optional[dict]:
     return payload
 
 
-def _parse_chip_info(data: dict) -> dict:
+def _parse_chip_info(data: dict, *, reveal: bool = False) -> dict:
     euicc_info2 = data.get("EUICCInfo2") or {}
     card_resource = euicc_info2.get("extCardResource") or {}
     addresses = data.get("EuiccConfiguredAddresses") or {}
+    eid = data.get("eidValue")
     return {
-        "eid": mask_identifier(data.get("eidValue")),
+        "eid": eid if reveal else mask_identifier(eid),
         "root_ds": addresses.get("rootDsAddress"),
         "firmware": euicc_info2.get("euiccFirmwareVer"),
         "profile_version": euicc_info2.get("profileVersion"),
@@ -87,10 +148,11 @@ def _parse_chip_info(data: dict) -> dict:
     }
 
 
-def _parse_profile(entry: dict) -> dict:
+def _parse_profile(entry: dict, *, reveal: bool = False) -> dict:
     nickname = entry.get("profileNickname")
+    iccid = entry.get("iccid")
     return {
-        "iccid": mask_identifier(entry.get("iccid")),
+        "iccid": iccid if reveal else mask_identifier(iccid),
         "name": nickname if nickname else entry.get("profileName"),
         "provider": entry.get("serviceProviderName"),
         "state": entry.get("profileState"),
@@ -98,10 +160,10 @@ def _parse_profile(entry: dict) -> dict:
     }
 
 
-def _parse_profile_list(data: Any) -> list:
+def _parse_profile_list(data: Any, *, reveal: bool = False) -> list:
     if not isinstance(data, list):
         return []
-    return [_parse_profile(item) for item in data if isinstance(item, dict)]
+    return [_parse_profile(item, reveal=reveal) for item in data if isinstance(item, dict)]
 
 
 def _structured_or_fallback(result: CommandResult, data_type: type) -> tuple:
@@ -141,31 +203,94 @@ def _process_notifications_if_enabled(config: Config) -> Optional[dict]:
     return _lpac(config, _lpac_args(config, "notifications"))
 
 
-def esim_info(config: Optional[Config] = None) -> dict:
+def esim_info(config: Optional[Config] = None, *, reveal: bool = False) -> dict:
     config = config or Config()
     result = _run_lpac(config, _lpac_args(config, "info"))
     data, fallback = _structured_or_fallback(result, dict)
     if fallback is not None:
         return fallback
-    parsed = _parse_chip_info(data)
+    if reveal:
+        audit_event("esim.info", "revealed", {}, config.audit_path)
+    parsed = _parse_chip_info(data, reveal=reveal)
     parsed["ok"] = True
     return parsed
 
 
-def esim_list(config: Optional[Config] = None) -> dict:
+def esim_list(config: Optional[Config] = None, *, reveal: bool = False) -> dict:
     config = config or Config()
     result = _run_lpac(config, _lpac_args(config, "list"))
     data, fallback = _structured_or_fallback(result, list)
     if fallback is not None:
         return fallback
-    return {"ok": True, "profiles": _parse_profile_list(data)}
+    if reveal:
+        audit_event("esim.list", "revealed", {"count": len(data)}, config.audit_path)
+    return {"ok": True, "profiles": _parse_profile_list(data, reveal=reveal)}
 
 
-def esim_download(activation_code: str, config: Optional[Config] = None, *, confirm: bool = False) -> dict:
+def _list_profiles_raw(config: Config) -> Optional[list]:
+    """Like esim_list, but returns unmasked lpac profile dicts for internal
+    use (e.g. esim_switch needs the real ICCID of whichever Profile is
+    currently enabled, which the public/masked esim_list can't provide)."""
+    result = _run_lpac(config, _lpac_args(config, "list"))
+    data, fallback = _structured_or_fallback(result, list)
+    if fallback is not None:
+        return None
+    return [item for item in data if isinstance(item, dict)]
+
+
+def esim_switch(iccid: str, config: Optional[Config] = None, *, confirm: bool = False) -> dict:
+    """Disable whichever Profile is currently enabled (if different from
+    `iccid`), then enable `iccid`. Saves the caller from having to look up
+    the currently active ICCID themselves before switching."""
+    require_confirm(confirm, "eSIM switch")
+    _ensure_vohive_not_active()
+    config = config or Config()
+
+    profiles = _list_profiles_raw(config)
+    if profiles is None:
+        return {"ok": False, "error": "could not read current profile list"}
+
+    target = next((p for p in profiles if p.get("iccid") == iccid), None)
+    if target is None:
+        return {"ok": False, "error": f"iccid {mask_identifier(iccid)} not found on this eUICC"}
+
+    if target.get("profileState") == "enabled":
+        return {"ok": True, "disabled": None, "enabled": mask_identifier(iccid), "note": "already enabled"}
+
+    currently_enabled = [p for p in profiles if p.get("profileState") == "enabled" and p.get("iccid") != iccid]
+
+    for p in currently_enabled:
+        disable_result = _lpac(config, _lpac_args(config, "disable", iccid=p["iccid"]))
+        if not disable_result.get("ok"):
+            return {"ok": False, "error": "failed to disable currently active profile", "disable_result": disable_result}
+
+    enable_result = _lpac(config, _lpac_args(config, "enable", iccid=iccid))
+    notification_result = _process_notifications_if_enabled(config)
+
+    return {
+        "ok": bool(enable_result.get("ok")),
+        "disabled": mask_identifier(currently_enabled[0]["iccid"]) if currently_enabled else None,
+        "enabled": mask_identifier(iccid) if enable_result.get("ok") else None,
+        "notification_result": notification_result,
+        "enable_result": enable_result,
+    }
+
+
+def esim_download(
+    activation_code: str,
+    config: Optional[Config] = None,
+    *,
+    confirm: bool = False,
+    on_progress: Optional[Callable[[str], None]] = None,
+) -> dict:
     require_confirm(confirm, "eSIM download")
     _ensure_vohive_not_active()
     config = config or Config()
-    result = _lpac(config, _lpac_args(config, "download", activation_code=activation_code))
+    args = _lpac_args(config, "download", activation_code=activation_code)
+    if on_progress:
+        result = _run_lpac_streaming(config, args, on_line=on_progress).to_dict(redact=True)
+    else:
+        result = _lpac(config, args)
     result["notification_result"] = _process_notifications_if_enabled(config)
     result["activation_code"] = "REDACTED"
     return result

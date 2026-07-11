@@ -152,6 +152,14 @@ class ListSmsTests(unittest.TestCase):
         self.assertNotEqual(result["messages"][0]["number"], "+8613800138000")
         self.assertEqual(result["messages"][0]["text"], "REDACTED")
 
+    def test_list_since_id_returns_only_newer_oldest_first(self):
+        from euiccbridge.core.sms_store import insert_incoming
+
+        id1 = insert_incoming(self.config.sms_db_path, "10086", "one", "received_read", None)
+        insert_incoming(self.config.sms_db_path, "10086", "two", "received_read", None)
+        result = list_sms(self.config, sync=False, since_id=id1, reveal=True)
+        self.assertEqual([m["text"] for m in result["messages"]], ["two"])
+
 
 class SmsSendTests(unittest.TestCase):
     def setUp(self):
