@@ -5,7 +5,7 @@ import re
 import select
 import termios
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 from .config import Config
 from .device_paths import discover_at_ports, discover_cellular_interfaces, discover_qmi_devices
@@ -35,38 +35,49 @@ def choose_at_port(config: Config) -> Optional[str]:
     return ports[2] if len(ports) >= 3 else (ports[0] if ports else None)
 
 
-def _native_serial_at(at_port: str, command: str, timeout: int = 8) -> str:
+def open_at_serial(at_port: str) -> int:
+    """Open and configure an AT serial port. Caller must os.close() the fd."""
     fd = os.open(at_port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    attrs = termios.tcgetattr(fd)
+    attrs[0] = termios.IGNPAR
+    attrs[1] = 0
+    attrs[2] = termios.B115200 | termios.CS8 | termios.CLOCAL | termios.CREAD
+    attrs[3] = 0
+    attrs[4] = termios.B115200
+    attrs[5] = termios.B115200
+    attrs[6][termios.VMIN] = 0
+    attrs[6][termios.VTIME] = 0
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    termios.tcflush(fd, termios.TCIOFLUSH)
+    return fd
+
+
+def read_serial_until(fd: int, markers: Sequence[str], timeout: float) -> str:
+    """Read from an open serial fd until one of `markers` appears or timeout."""
+    deadline = time.time() + timeout
+    chunks = []
+    while time.time() < deadline:
+        readable, _, _ = select.select([fd], [], [], 0.25)
+        if not readable:
+            continue
+        try:
+            data = os.read(fd, 4096)
+        except BlockingIOError:
+            continue
+        if not data:
+            continue
+        chunks.append(data)
+        text = b"".join(chunks).decode("utf-8", errors="replace")
+        if any(marker in text for marker in markers):
+            return text
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def _native_serial_at(at_port: str, command: str, timeout: int = 8) -> str:
+    fd = open_at_serial(at_port)
     try:
-        attrs = termios.tcgetattr(fd)
-        attrs[0] = termios.IGNPAR
-        attrs[1] = 0
-        attrs[2] = termios.B115200 | termios.CS8 | termios.CLOCAL | termios.CREAD
-        attrs[3] = 0
-        attrs[4] = termios.B115200
-        attrs[5] = termios.B115200
-        attrs[6][termios.VMIN] = 0
-        attrs[6][termios.VTIME] = 0
-        termios.tcsetattr(fd, termios.TCSANOW, attrs)
-        termios.tcflush(fd, termios.TCIOFLUSH)
         os.write(fd, f"{command}\r".encode("ascii"))
-        deadline = time.time() + timeout
-        chunks = []
-        while time.time() < deadline:
-            readable, _, _ = select.select([fd], [], [], 0.25)
-            if not readable:
-                continue
-            try:
-                data = os.read(fd, 4096)
-            except BlockingIOError:
-                continue
-            if not data:
-                continue
-            chunks.append(data)
-            text = b"".join(chunks).decode("utf-8", errors="replace")
-            if "\nOK" in text or "\rOK" in text or "ERROR" in text:
-                return text
-        return b"".join(chunks).decode("utf-8", errors="replace")
+        return read_serial_until(fd, ["\nOK", "\rOK", "ERROR"], timeout=timeout)
     finally:
         os.close(fd)
 

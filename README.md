@@ -24,8 +24,12 @@ wraps and coordinates proven lower-level tools such as `lpac`, `ModemManager`,
 - Do not implement GSMA RSP, APDU, QMI, MBIM, IMS, ePDG, IPsec, or SIP stacks.
 - Do not promise VoWiFi calling or SMS over WiFi Calling in v1.
 - Do not reuse the closed VoHive Web UI bundle or binary.
-- Do not build a proxy pool, commercial traffic pool, Bot platform, or VoWiFi
-  outbound calling feature in v1.
+- Do not build a multi-tenant/commercial traffic pool, IP-rotation-for-hire
+  service, Bot platform, or VoWiFi outbound calling feature in v1. (A
+  single-SIM, self-use SOCKS5/HTTP proxy bound to whichever cellular
+  interface is currently active is a different, smaller thing — see
+  Upcoming Tasks / Longer-term. The line being drawn is multi-tenant/pool vs.
+  self-use, not "proxy vs. no proxy".)
 
 ## Architecture
 
@@ -100,6 +104,7 @@ python3 -m euiccbridge esim download --activation-code-stdin --confirm --json
 python3 -m euiccbridge esim enable --iccid <iccid> --confirm --json
 python3 -m euiccbridge esim disable --iccid <iccid> --confirm --json
 python3 -m euiccbridge esim delete --iccid <iccid> --confirm --json
+python3 -m euiccbridge sms sync --json
 python3 -m euiccbridge sms list --json
 python3 -m euiccbridge sms send --to <number> --text <text> --confirm --json
 python3 -m euiccbridge data diagnose --apn <apn> --json
@@ -196,6 +201,64 @@ Implemented and verified:
   - QMI auto-discovery.
   - `lpac` command template handling.
   - redaction behavior.
+- `lpac` JSON parsing:
+  - `esim info` returns structured eUICC fields (`eid`, `root_ds`, `firmware`,
+    `profile_version`, `svn`, `sas`, `free_nvram_bytes`, `free_volatile_bytes`,
+    `installed_applications`) instead of a raw `stdout` string.
+  - `esim list` returns structured `profiles` objects (`iccid`, `name`,
+    `provider`, `state`, `class`); `name` prefers `profileNickname` and falls
+    back to `profileName`.
+  - Raw `lpac` output is only surfaced when the command fails or its output
+    cannot be parsed, so failures stay debuggable without leaking raw eUICC
+    data on the success path.
+  - EID/ICCID masking is applied to the parsed fields directly, not via
+    regex-on-raw-JSON.
+  - Parser unit tests use the real captured Eastcompeace/giffgaff `lpac chip
+    info` and `lpac profile list` JSON as fixtures.
+- SMS backend decision and implementation:
+  - Evaluated `ModemManager`/`mmcli` on the validated Debian VM: installed
+    cleanly via apt, but `mmcli -L` reported "No modems were found" even
+    though `lsusb`/udev saw the device (likely contention with the QMI/AT
+    channels EuiccBridge already owns directly). VoHive's own docs
+    (`dji-4g-vohive-mac-main/vohive-release-1.5.5/README.md`) independently
+    confirm this shape of conflict: VoHive manages the modem itself via
+    `qmi-proxy` and instructs disabling `ModemManager` rather than depending
+    on it. Decision: **AT/PDU-direct only**, no `ModemManager` dependency.
+    `ModemManager` was removed (`systemctl disable --now`) from the VM.
+  - `core/gsm_pdu.py`: self-contained GSM 03.40/03.38 PDU codec. Outgoing is
+    always UCS2 (one code path for ASCII and Chinese; long messages are
+    auto-split into UDH-concatenated segments at 67 chars/segment). Incoming
+    is decoded per the sender's actual DCS (UCS2 decode is exact; GSM 7-bit
+    default alphabet decode is best-effort, flagged via an `alphabet` field).
+    15 unit tests, including round-trips for numbers, UCS2, GSM7, timestamps,
+    and multi-part concatenation.
+  - `core/sms_store.py`: local SQLite store (`/var/lib/euiccbridge/sms.db`,
+    path configurable via `sms_db_path`). Stores full (unmasked) number/text
+    because that's what makes the store useful; redaction happens at the
+    CLI/API output layer only, matching `esim`/`device status`. This file is
+    the intended decoupling point — any future consumer (push notifier,
+    WebUI, a simple query script) reads it directly and never needs to touch
+    the serial port or understand AT/PDU.
+  - `core/sms.py`: `sms_sync()` reads the modem in PDU mode
+    (`AT+CMGF=0`, explicit `AT+CPMS="ME","ME","ME"`, `AT+CMGL=4`), reassembles
+    multi-part messages (incomplete concatenated groups are left on the modem
+    for the next sync rather than dropped), persists complete messages to the
+    store, then deletes them off the modem with `AT+CMGD` so modem storage
+    stays near-empty. `ME` was chosen over SIM (`SM`) storage because SIM slot
+    counts are often very small (10-30 messages) and filling them silently
+    drops new incoming SMS; `ME` capacity is much larger and the store+delete
+    cycle keeps it from mattering much either way. `list_sms()` defaults to
+    sync-then-read-the-store (`sync=False` / `--no-sync` for a pure store
+    read). `send_sms()` builds PDU(s) via `gsm_pdu`, sends each segment
+    through an interactive `AT+CMGS` (wait for `>` prompt, write PDU + Ctrl+Z,
+    wait for `+CMGS:`), and records the result to the store. Daily send limit
+    is now backed by a SQLite count instead of scanning the audit log.
+  - CLI/MCP: added `sms sync` (both); `sms list` gained `--no-sync`
+    (`sync_sms_tool`/`list_sms_tool(sync=...)` on the MCP side).
+  - Real-hardware validation (read path only so far): `sms sync`/`sms list`
+    run cleanly against the actual modem in PDU mode with an empty mailbox;
+    `device status`/`esim info`/`esim list` re-verified unaffected by the PDU
+    mode switch and the (since-removed) `ModemManager` detour.
 
 Current verified commands:
 
@@ -204,57 +267,54 @@ python3 -m unittest discover -s tests
 python3 -m euiccbridge device status --json
 python3 -m euiccbridge esim info --json
 python3 -m euiccbridge esim list --json
+python3 -m euiccbridge sms sync --json
+python3 -m euiccbridge sms list --json
 ```
 
 ## Current Task
 
-The current task is to convert `lpac` raw JSON output into EuiccBridge-native
-structured JSON.
-
-Today `esim info` and `esim list` work, but the `lpac` JSON is still returned
-inside a redacted `stdout` string. The next implementation should parse it and
-return stable fields such as:
-
-```json
-{
-  "ok": true,
-  "eid": "****************************3333",
-  "root_ds": "lpa.ds.gsma.com",
-  "firmware": "4.2.0",
-  "sas": "ED-ZI-UP-0826",
-  "profiles": [
-    {
-      "iccid": "***************2222",
-      "name": "giffgaff",
-      "provider": "giffgaff",
-      "state": "enabled",
-      "class": "operational"
-    }
-  ]
-}
-```
+The current task is real-hardware validation of `sms send` (the write path).
+Everything up to this point (PDU build, segmentation, store, allowlist,
+confirm, daily limit) is implemented and unit-tested, but has not been
+exercised against the real modem — unlike `sms sync`/`sms list`, sending
+transmits a real SMS with a real (roaming) carrier cost, so it needs explicit
+user go-ahead on target number and content before each real run.
 
 Acceptance criteria:
 
-- `python3 -m euiccbridge esim info --json` returns parsed eUICC fields.
-- `python3 -m euiccbridge esim list --json` returns parsed Profile objects.
-- Raw `lpac` output is omitted by default.
-- A future debug flag can expose raw output if needed.
-- Existing redaction remains intact.
-- Parser unit tests cover the current Eastcompeace/giffgaff output shape.
+- `python3 -m euiccbridge sms send --to <number> --text <text> --confirm --json`
+  returns `ok: true` with a modem-confirmed `+CMGS:`.
+- Content arrives correctly on the receiving phone, for both a plain-ASCII
+  test and a Chinese-text test (validates UCS2 round-trips through a real
+  carrier, not just our own encode/decode).
+- The sent message shows up in the local SQLite store with `direction: out`,
+  `status: sent`.
+- `vohive.service` and `ModemManager` remain inactive/disabled throughout;
+  `device status`/`esim info` still work unaffected afterward.
+
+Once this is verified, move on to the `doctor` command described below.
 
 ## Upcoming Tasks
 
 Near-term:
 
-- Parse and normalize `lpac` JSON output.
-- Add a `doctor` command that checks:
-  - AT port availability.
-  - QMI availability.
+- `doctor` command that checks whether the host is ready to run EuiccBridge,
+  so setup problems are diagnosed before a user runs a write operation:
+  - AT port availability (found, and readable/writable).
+  - QMI availability (`/dev/cdc-wdm*` present, and responsive).
   - `qmicli` presence.
-  - `lpac` presence.
-  - `lpac` APDU backend support.
-  - device permissions.
+  - `lpac` presence at the configured `lpac_path`.
+  - `lpac` APDU backend support (QMI backend responds).
+  - Device permissions (current user can access the discovered AT/QMI paths,
+    or root is required).
+  - Acceptance: `python3 -m euiccbridge doctor --json` returns one
+    structured result per check (pass/fail/warn + remediation hint), works
+    with both auto-discovered and pinned config, non-zero exit if any check
+    fails, no write operations triggered, unit tests cover missing `lpac`,
+    missing QMI device, permission-denied AT port.
+- Add a debug flag to `esim info`/`esim list` that can include the raw `lpac`
+  payload for troubleshooting (structured parsing already omits it by
+  default).
 - Add install/dependency guidance:
   - Debian: `libqmi-utils`, `libpcsclite1`, `lpac`.
   - OpenWrt: `uqmi`/QMI kernel modules, plus a suitable `lpac` build.
@@ -262,14 +322,36 @@ Near-term:
 - Add permission guidance for running as root versus adding the user to
   `dialout` or equivalent device groups.
 
-SMS/keepalive:
+SMS follow-ups (after real-hardware send is verified):
 
-- Decide the SMS backend:
-  - Prefer `ModemManager/mmcli` for Linux if it can be isolated cleanly.
-  - Fall back to AT SMS only on devices where `AT+CMGF/CMGL/CMGS` works.
-- Add SMS read parser.
-- Add SMS send with allowlist and confirmation.
-- Add scheduled keepalive SMS only after manual send is verified.
+- Add scheduled keepalive SMS (v1.1 roadmap item).
+- Optional GSM 7-bit *encode* path for outgoing SMS (currently UCS2-only by
+  design; would extend single-segment length from 70 to 160 chars for
+  pure-ASCII content, at the cost of a from-scratch 7-bit alphabet encoder
+  that needs its own correctness bar).
+- `+CMTI` unsolicited-notification handling for near-real-time incoming SMS,
+  instead of poll-only `sms sync` (would matter for auto-reply/forwarding
+  features; not needed for the current CLI-driven usage).
+
+Self-use single-card proxy (deferred until after SMS/doctor/eSIM-write work):
+
+- Scoped down from VoHive's multi-tenant "traffic pool" (per-device proxy
+  instances, IP rotation, pool management for resale) to a single SOCKS5/HTTP
+  proxy that always routes through whichever cellular interface
+  `discover_cellular_interfaces()` currently reports as active — no
+  per-profile config, no rotation logic, no instance lifecycle management. If
+  the active eSIM Profile is switched, the proxy doesn't need to know or
+  care; it just keeps pointing at "the current interface."
+- Likely just a standard off-the-shelf SOCKS5/HTTP proxy (e.g. `microsocks`,
+  `dante`) plus a policy-routing rule (`ip rule`/`ip route`) binding its
+  egress to the active interface's gateway — probably a thin
+  wrapper/doctor-style check rather than new core business logic.
+- Traffic through this proxy consumes the active SIM's own data allowance
+  (roaming rates apply if roaming) — this needs to be obvious in any
+  eventual command output/docs, not just a README footnote.
+- Explicitly NOT in scope here: multi-tenant access, IP-for-hire, any
+  per-request IP rotation/pool selection. See the Non-Goals note above for
+  where that line is drawn.
 
 eSIM write operations:
 

@@ -4,12 +4,12 @@ import argparse
 import json
 import sys
 
-from .core.config import load_config
+from .core.config import add_sms_allowlist_number, list_sms_allowlist, load_config, remove_sms_allowlist_number
 from .core.data import diagnose_data_connection, test_interface_connectivity
 from .core.device import get_device_status
 from .core.esim import esim_delete, esim_disable, esim_download, esim_enable, esim_info, esim_list
 from .core.security import SafetyError
-from .core.sms import list_sms, send_sms
+from .core.sms import list_sms, send_sms, sms_sync
 
 
 def print_result(result: dict, as_json: bool) -> int:
@@ -52,6 +52,17 @@ def build_parser() -> argparse.ArgumentParser:
     sms_sub = sms.add_subparsers(dest="command", required=True)
     sms_list = sms_sub.add_parser("list")
     sms_list.add_argument("--json", action="store_true")
+    sms_list.add_argument("--no-sync", action="store_true", help="read the local store only, skip pulling new messages off the modem")
+    sms_list.add_argument("--reveal", action="store_true", help="show unmasked numbers and SMS text instead of redacted output")
+    sms_sync_parser = sms_sub.add_parser("sync")
+    sms_sync_parser.add_argument("--json", action="store_true")
+    sms_allowlist = sms_sub.add_parser("allowlist")
+    sms_allowlist_sub = sms_allowlist.add_subparsers(dest="allowlist_command", required=True)
+    sms_allowlist_sub.add_parser("list").add_argument("--json", action="store_true")
+    for name in ["add", "remove"]:
+        p = sms_allowlist_sub.add_parser(name)
+        p.add_argument("--number", required=True)
+        p.add_argument("--json", action="store_true")
     sms_send = sms_sub.add_parser("send")
     sms_send.add_argument("--to", required=True)
     sms_send.add_argument("--text", required=True)
@@ -93,7 +104,16 @@ def main(argv: list[str] | None = None) -> int:
                 return print_result(esim_delete(args.iccid, config, confirm=args.confirm, force=args.force), args.json)
         if args.area == "sms":
             if args.command == "list":
-                return print_result(list_sms(config), args.json)
+                return print_result(list_sms(config, sync=not args.no_sync, reveal=args.reveal), args.json)
+            if args.command == "sync":
+                return print_result(sms_sync(config), args.json)
+            if args.command == "allowlist":
+                if args.allowlist_command == "list":
+                    return print_result(list_sms_allowlist(args.config), args.json)
+                if args.allowlist_command == "add":
+                    return print_result(add_sms_allowlist_number(args.number, args.config), args.json)
+                if args.allowlist_command == "remove":
+                    return print_result(remove_sms_allowlist_number(args.number, args.config), args.json)
             if args.command == "send":
                 return print_result(send_sms(args.to, args.text, config, confirm=args.confirm), args.json)
         if args.area == "data":

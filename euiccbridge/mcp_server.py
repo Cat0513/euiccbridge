@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from .core.config import load_config
+from .core.config import add_sms_allowlist_number, list_sms_allowlist, load_config, remove_sms_allowlist_number
 from .core.data import diagnose_data_connection
 from .core.device import get_device_status
 from .core.esim import esim_delete, esim_disable, esim_download, esim_enable, esim_info, esim_list
-from .core.sms import list_sms, send_sms
+from .core.sms import list_sms, send_sms, sms_sync
 
 
 def main() -> None:
@@ -49,8 +49,24 @@ def main() -> None:
         return esim_delete(iccid, config, confirm=confirm, force=force)
 
     @mcp.tool()
-    def list_sms_tool() -> dict:
-        return list_sms(config)
+    def list_sms_tool(sync: bool = True, reveal: bool = False) -> dict:
+        return list_sms(config, sync=sync, reveal=reveal)
+
+    @mcp.tool()
+    def sync_sms_tool() -> dict:
+        return sms_sync(config)
+
+    @mcp.tool()
+    def list_sms_allowlist_tool() -> dict:
+        return list_sms_allowlist()
+
+    @mcp.tool()
+    def add_sms_allowlist_number_tool(number: str) -> dict:
+        return add_sms_allowlist_number(number)
+
+    @mcp.tool()
+    def remove_sms_allowlist_number_tool(number: str) -> dict:
+        return remove_sms_allowlist_number(number)
 
     @mcp.tool()
     def send_sms_tool(number: str, text: str, confirm: bool = False) -> dict:
