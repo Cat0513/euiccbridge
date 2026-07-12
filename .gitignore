@@ -16,6 +16,9 @@ vohive-vm-transfer.tar.gz
 .DS_Store
 **/.DS_Store
 
+# Claude Code session state (not project content)
+.claude/
+
 # Python
 __pycache__/
 *.pyc
