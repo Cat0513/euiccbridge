@@ -186,3 +186,52 @@ a different program linked against the same TLS stack -- though this isn't
 guaranteed either; the reliable fix is still resolving the DNS-injection
 problem upstream (different network path) rather than working around it
 downstream.
+
+## A USB cellular module isn't recognized by any generic Linux driver
+
+**Symptom:** `lsusb` shows the module under a vendor-specific USB ID instead
+of its actual chipset's ID (for example, a DJI-branded 4G module built
+around a Quectel EC25 shows up as `2ca3:4006`, DJI's own private ID,
+instead of `2c7c:0125`). The kernel's generic `option`/`qmi_wwan` drivers
+don't bind to it automatically, so no `/dev/ttyUSB*` or `/dev/cdc-wdm*`
+nodes appear at all.
+
+**Why:** some OEMs rebrand a standard modem chipset under their own USB
+VID:PID so it only binds to their own (often closed-source) driver/app.
+The underlying chipset is unchanged and still understands the same AT
+command set as the genuine part.
+
+**Fix:** force the kernel's `option` driver to bind to the vendor-specific
+ID, then use a chipset-specific AT command to rewrite the module's own USB
+identity in its persistent config -- after that it enumerates as the real
+chipset on every future boot, no special driver binding needed again.
+
+```bash
+modprobe option
+echo <raw-vid> <raw-pid> | tee /sys/bus/usb-serial/drivers/option1/new_id
+# find the resulting /dev/ttyUSB<N> that answers plain "AT" with "OK",
+# then on a Quectel-chipset module:
+echo 'AT+QCFG="usbcfg",0x2C7C,0x0125,<flags>' | socat - /dev/ttyUSB<N>,crnl
+echo 'AT+CFUN=1,1' | socat - /dev/ttyUSB<N>,crnl   # reboot the module to apply
+```
+
+**This is a permanent NVM write on the module**, not undone by unplugging
+or a reboot -- but it's not one-way either: the same command run again
+with the VID:PID swapped back reverts it, provided you know the module's
+exact original `<flags>` value. Always read the current config with a
+plain, argument-less query *before* writing anything new
+(`AT+QCFG="usbcfg"`, no parameters) and save the output -- that's what you'd
+replay to convert back later.
+
+`scripts/dji-ec25-convert.sh` automates this end to end for the DJI/EC25
+case: it discovers the raw device, finds the right AT port itself (no
+hardcoded `ttyUSB<N>`), always backs up the current config to a file
+before touching anything, shows exactly what it's about to write and
+requires confirmation, then performs the write and reboot. Run it with
+`--help` for the full flag list; it defaults to DJI's ID (`2ca3:4006`) as
+the source and Quectel EC25 (`0x2C7C:0x0125`) as the target, but both are
+overridable for other rebranded-chipset devices.
+
+If this is a VM with USB passthrough, expect the passthrough to drop when
+the module reboots and re-enumerates under its new identity -- you'll
+likely need to re-attach it in your hypervisor's USB panel afterward.

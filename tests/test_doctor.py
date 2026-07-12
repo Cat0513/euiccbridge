@@ -101,6 +101,23 @@ class DoctorFailureTests(unittest.TestCase):
         self.assertEqual(backend_check["status"], "fail")
         self.assertIn("no reader found", backend_check["detail"])
 
+    @patch("euiccbridge.core.doctor.command_exists", return_value=True)
+    @patch("euiccbridge.core.esim._run_lpac")
+    @patch("euiccbridge.core.doctor.discover_working_qmi_device", return_value="/dev/cdc-wdm0")
+    @patch("euiccbridge.core.doctor.discover_qmi_devices", return_value=["/dev/cdc-wdm0"])
+    @patch("euiccbridge.core.doctor.find_responsive_at_port", return_value="/dev/ttyUSB2")
+    @patch("euiccbridge.core.doctor.discover_at_ports", return_value=["/dev/ttyUSB2"])
+    @patch("euiccbridge.core.doctor.os.access", return_value=True)
+    def test_lpac_backend_warns_when_no_euicc_present(self, _access, _ports, _at_port, _qmi_devs, _qmi_working, mock_run_lpac, _cmd_exists):
+        mock_run_lpac.return_value = CommandResult(
+            args=["lpac"], returncode=255, stdout="",
+            stderr="error: open logical channel operation failed: QMI protocol error (80): 'SimFileNotFound'",
+        )
+        result = run_doctor(Config())
+        backend_check = _by_check(result, "lpac_backend")
+        self.assertEqual(backend_check["status"], "warn")
+        self.assertIn("no eUICC detected", backend_check["detail"])
+
     @patch("euiccbridge.core.doctor.run_command")
     @patch("euiccbridge.core.doctor.command_exists", return_value=True)
     @patch("euiccbridge.core.esim._run_lpac")

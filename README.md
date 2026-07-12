@@ -149,8 +149,9 @@ stream `lpac`'s progress live instead of waiting for one final JSON blob.
 - SMS sending requires explicit confirmation and an allowlisted recipient,
   plus a configurable daily send limit.
 - EID, ICCID, IMSI, IMEI, phone numbers, activation codes, and SMS bodies are
-  redacted by default in every command's output; an explicit `--reveal` flag
-  (audited when used) opts out per-call.
+  redacted by default in every command's output; an explicit opt-out flag
+  (audited when used) reveals it per-call — `--reveal` on `esim`/`sms`
+  commands, `--no-redact` on `device status`.
 - MCP dangerous tools require `confirm: true`.
 - Services do not listen on public interfaces.
 
@@ -165,6 +166,14 @@ Compatibility tiers:
 - Tier 1: Quectel EC25/EG25/EC20-like AT + QMI modems.
 - Tier 2: Other cellular modems exposing standard AT registration/SMS commands.
 - Tier 3: `lpac`-supported eUICC readers, eSIM management only.
+
+Tiers 1 and 2 need only a SIM (physical or eSIM) to work — device status,
+signal, registration, data diagnosis, and SMS all operate at the AT/QMI
+layer and don't care what kind of SIM is inserted. Tier 3 (the `esim`
+command family) specifically needs an actual eUICC with a GSMA ISD-R
+applet; a plain (non-eUICC) SIM makes every `esim` command fail, and
+`doctor`'s `lpac_backend` check reports this distinctly (`warn`, "no eUICC
+detected") rather than treating it as a broken environment.
 
 Not supported: phone built-in eSIM interfaces, native macOS/Windows USB modem
 management, generic VoWiFi calling/SMS.

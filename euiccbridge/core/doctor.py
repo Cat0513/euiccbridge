@@ -66,7 +66,14 @@ def _check_lpac_backend(config: Config, lpac_present: bool) -> dict:
 
     result = _run_lpac(config, _lpac_args(config, "info"))
     if not result.ok:
-        detail = f"lpac chip info failed: {result.stderr.strip()[:200] or result.stdout.strip()[:200]}"
+        stderr = result.stderr.strip()
+        if "SimFileNotFound" in stderr:
+            return _check(
+                "lpac_backend", "warn",
+                "no eUICC detected (SIM has no ISD-R applet) -- this is a plain SIM, not an eSIM card",
+                "eSIM commands are unavailable with this SIM; AT/QMI/data/SMS are unaffected and don't need an eUICC",
+            )
+        detail = f"lpac chip info failed: {stderr[:200] or result.stdout.strip()[:200]}"
         return _check("lpac_backend", "fail", detail, "check LPAC_APDU/QMI device config, or permissions")
     return _check("lpac_backend", "pass", "lpac chip info succeeded (read-only)")
 
