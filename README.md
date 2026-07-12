@@ -94,7 +94,9 @@ concerns.
 
 ## v1 Scope
 
-- Device discovery: AT port, QMI device, cellular interface, IMEI, ICCID, IMSI.
+- Device discovery: AT port, QMI device, cellular interface, IMEI, ICCID, IMSI,
+  subscriber number (when the SIM has one written to it — many data-only/IoT
+  SIMs don't).
 - Radio state: operator, PLMN, registration state, signal, LTE band, APN, PDP,
   interface IP.
 - eSIM management: EID, Profile list, download, enable, disable, delete,

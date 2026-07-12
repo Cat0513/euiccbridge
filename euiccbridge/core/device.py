@@ -127,6 +127,13 @@ def parse_imsi(text: str) -> Optional[str]:
     return None
 
 
+def parse_subscriber_number(text: str) -> Optional[str]:
+    """Many SIMs (data-only/IoT SIMs especially) never have this written to
+    them, so AT+CNUM returning OK with no +CNUM line is common and expected,
+    not a failure -- there's simply no number to report for that SIM."""
+    return _first_match(r'\+CNUM:\s*"[^"]*",\s*"([^"]+)"', text)
+
+
 def parse_csq(text: str) -> dict:
     value = _first_match(r"\+CSQ:\s*(\d+),(\d+)", text)
     if not value:
@@ -202,7 +209,7 @@ def get_device_status(config: Optional[Config] = None, *, redact: bool = True) -
         return status
 
     outputs: Dict[str, str] = {}
-    for command in ["AT+QCCID", "AT+CIMI", "AT+CSQ", "AT+CEREG?", "AT+CREG?", "AT+CGREG?", "AT+COPS?", "AT+QNWINFO", "AT+CGDCONT?", "AT+CGACT?", "AT+CGPADDR"]:
+    for command in ["AT+QCCID", "AT+CIMI", "AT+CNUM", "AT+CSQ", "AT+CEREG?", "AT+CREG?", "AT+CGREG?", "AT+COPS?", "AT+QNWINFO", "AT+CGDCONT?", "AT+CGACT?", "AT+CGPADDR"]:
         try:
             outputs[command] = run_at(at_port, command)
         except OSError as exc:
@@ -223,9 +230,11 @@ def get_device_status(config: Optional[Config] = None, *, redact: bool = True) -
 
     iccid = parse_iccid(outputs["AT+QCCID"])
     imsi = parse_imsi(outputs["AT+CIMI"])
+    number = parse_subscriber_number(outputs["AT+CNUM"])
     status["sim"] = {
         "iccid": mask_identifier(iccid) if redact else iccid,
         "imsi": mask_identifier(imsi) if redact else imsi,
+        "number": mask_identifier(number) if redact else number,
     }
     status["radio"] = {
         "signal": parse_csq(outputs["AT+CSQ"]),

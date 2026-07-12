@@ -8,6 +8,7 @@ from euiccbridge.core.device import (
     parse_pdp_address,
     parse_qnwinfo,
     parse_registration,
+    parse_subscriber_number,
 )
 from euiccbridge.core.security import mask_identifier, redact_text
 
@@ -15,6 +16,11 @@ from euiccbridge.core.security import mask_identifier, redact_text
 class ParserTests(unittest.TestCase):
     def test_parse_iccid_strips_f_padding(self):
         self.assertEqual(parse_iccid("+QCCID: 8900000000000001111F\nOK"), "8900000000000001111")
+
+    def test_parse_subscriber_number(self):
+        self.assertEqual(parse_subscriber_number('+CNUM: "","+8613800138000",145\nOK'), "+8613800138000")
+        # many SIMs (data-only/IoT especially) never have this written -- OK with no +CNUM line is normal
+        self.assertIsNone(parse_subscriber_number("OK"))
 
     def test_parse_registration_denied(self):
         self.assertEqual(parse_registration("+CEREG: 0,3", "CEREG")["label"], "registration_denied")
