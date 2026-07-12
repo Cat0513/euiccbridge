@@ -1,0 +1,9 @@
+[Unit]
+Description=EuiccBridge SMS sync for device %i (pull new messages off the modem into the local store)
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/debian/euiccbridge-src
+ExecStart=/usr/bin/python3 -m euiccbridge --device %i sms sync --json
+User=root

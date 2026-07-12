@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import select
@@ -9,9 +10,10 @@ from typing import Dict, List, Optional, Sequence
 
 from .config import Config
 from .device_paths import discover_at_ports, discover_cellular_interfaces, discover_qmi_devices
-from .qmi import get_qmi_status
+from .device_topology import discover_devices
+from .qmi import find_working_qmi_device_among, get_qmi_status
 from .runner import command_exists, run_command
-from .security import mask_identifier
+from .security import SafetyError, mask_identifier
 
 
 REG_STATE = {
@@ -96,17 +98,72 @@ def run_at(at_port: str, command: str, timeout: int = 8) -> str:
     return _native_serial_at(at_port, command, timeout=timeout)
 
 
-def find_responsive_at_port(config: Config) -> Optional[str]:
-    if config.at_port:
-        return config.at_port
-    for port in discover_at_ports():
+def find_responsive_port_among(candidates: Sequence[str]) -> Optional[str]:
+    """Probe a specific list of AT-port candidates (e.g. one physical
+    device's own ports, from `device_topology.discover_devices()`) rather
+    than every port on the system -- used both by `find_responsive_at_port`
+    (candidates = every port found) and by `resolve_device_config`
+    (candidates = just the selected device's ports)."""
+    for port in candidates:
         try:
             response = run_at(port, "AT", timeout=3)
         except OSError:
             continue
         if re.search(r"(^|\r|\n)OK(\r|\n|$)", response):
             return port
-    return choose_at_port(config)
+    return None
+
+
+def find_responsive_at_port(config: Config) -> Optional[str]:
+    if config.at_port:
+        return config.at_port
+    return find_responsive_port_among(discover_at_ports()) or choose_at_port(config)
+
+
+def resolve_device_config(config: Config, device: Optional[str] = None) -> Config:
+    """Resolve a --device selector (or config.default_device) against the
+    physical devices currently attached, returning a Config with
+    at_port/qmi_device/interface/lpac_qmi_device/lpac_at_device pinned to
+    that one device.
+
+    This is the fix for a confirmed real-hardware bug: with more than one
+    physical modem attached, `find_responsive_at_port`/
+    `discover_working_qmi_device` each independently picked "whichever
+    candidate responds first," with no guarantee they picked the same
+    physical device -- producing a `device status` response mixing SIM/
+    ICCID from one modem with home_network from another. Raises
+    SafetyError instead of guessing when the selection is ambiguous or
+    doesn't match anything attached.
+    """
+    selector = device or config.default_device
+    if config.at_port and config.qmi_device:
+        return config  # fully pinned already, nothing to resolve
+    devices = discover_devices()
+    if selector:
+        matches = [d for d in devices if selector in (d["label"], d["serial"], d["usb_path"])]
+        if not matches:
+            raise SafetyError(f"no attached device matches --device '{selector}' (see `device list`)")
+        chosen = matches[0]
+    elif not devices:
+        return config  # nothing found at all; let the existing per-check errors report that
+    elif len(devices) == 1:
+        chosen = devices[0]
+    else:
+        labels = [d["label"] for d in devices]
+        raise SafetyError(f"{len(devices)} devices found ({labels}) but none selected -- pass --device <label>")
+
+    at_port = config.at_port or find_responsive_port_among(chosen["at_ports"])
+    qmi_device = config.qmi_device or find_working_qmi_device_among(chosen["qmi_devices"])
+    interface = config.interface or (chosen["interfaces"][0] if chosen["interfaces"] else None)
+    return dataclasses.replace(
+        config,
+        at_port=at_port,
+        qmi_device=qmi_device,
+        interface=interface,
+        lpac_qmi_device=config.lpac_qmi_device or qmi_device,
+        lpac_at_device=config.lpac_at_device or at_port,
+        device_label=config.device_label or chosen["label"],
+    )
 
 
 def _first_match(pattern: str, text: str) -> Optional[str]:
@@ -190,8 +247,13 @@ def parse_pdp_address(text: str) -> Optional[str]:
 def get_device_status(config: Optional[Config] = None, *, redact: bool = True) -> dict:
     config = config or Config()
     at_port = find_responsive_at_port(config)
-    qmi_devices = discover_qmi_devices()
-    interfaces = discover_cellular_interfaces()
+    # once a device is resolved/pinned, scope these to that device instead of
+    # every QMI device/interface on the system -- otherwise a status response
+    # for one selected device could list another physical device's QMI/net
+    # nodes here even though every other field correctly reflects only the
+    # selected one.
+    qmi_devices = [config.qmi_device] if config.qmi_device else discover_qmi_devices()
+    interfaces = [config.interface] if config.interface else discover_cellular_interfaces()
     status = {
         "ok": True,
         "at_port": at_port,

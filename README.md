@@ -120,6 +120,7 @@ same result shape.
 
 ```bash
 python3 -m euiccbridge doctor --json
+python3 -m euiccbridge device list --json
 python3 -m euiccbridge device status --json
 python3 -m euiccbridge esim info --json
 python3 -m euiccbridge esim list --json
@@ -139,6 +140,40 @@ python3 -m euiccbridge data test --interface <iface> --json
 `esim download` prompts for the activation code on stdin (paste + Enter, no
 Ctrl+D needed) rather than taking it as an argument; add `-v/--verbose` to
 stream `lpac`'s progress live instead of waiting for one final JSON blob.
+
+### Multiple devices
+
+If more than one physical modem is attached, every command above needs a
+top-level `--device <label>` (before the subcommand) to say which one to
+target:
+
+```bash
+python3 -m euiccbridge device list --json
+python3 -m euiccbridge --device 5-3 device status --json
+python3 -m euiccbridge --device 5-3 esim list --json
+python3 -m euiccbridge --device 5-3 sms send --to <number> --text <text> --confirm --json
+```
+
+`device list` shows each attached device's label (its USB serial number if
+the hardware reports one, otherwise its USB bus-port path e.g. `5-3` --
+some rebranded/OEM modules don't report a serial). Devices are identified
+by correlating AT port + QMI device + network interface via Linux USB
+topology (sysfs), not by enumeration order, since `/dev/ttyUSB*` numbering
+isn't stable across reconnects.
+
+Omitting `--device` works exactly as before when exactly one device is
+attached (nothing changes for single-device setups). With more than one
+attached and no `--device` given, every command fails explicitly with
+`"N devices found (...) but none selected"` rather than silently guessing
+-- auto-discovering AT port and QMI device independently, with no
+guarantee they picked the same physical modem, previously produced a
+`device status` response silently mixing fields from two different modems
+together (see `docs/TROUBLESHOOTING.md`). Set `default_device` in config
+to avoid passing `--device` on every call.
+
+SMS messages are tagged with the device they were sent/received through,
+and the daily send limit (`sms_daily_limit`) is tracked per device, not
+globally -- two modems each get their own budget.
 
 ## Safety Rules
 
@@ -183,9 +218,11 @@ management, generic VoWiFi calling/SMS.
 ## Roadmap
 
 - v1: local CLI + MCP, device status, eSIM management, SMS, data diagnosis,
-  `doctor` — **complete**, every item unit-tested and real-hardware
-  validated except eSIM `download`'s success path, which is validated but
-  depends on network conditions outside this project's control (see
+  `doctor`, multi-device selection (`--device`, per-device SMS attribution
+  and daily limits) — **complete**, every item unit-tested and real-hardware
+  validated (including with two physical modems attached simultaneously)
+  except eSIM `download`'s success path, which is validated but depends on
+  network conditions outside this project's control (see
   `docs/TROUBLESHOOTING.md`).
 - v1.1: scheduled keepalive SMS with allowlist, limits, retries, and reports.
 - v1.2: local Web API backed by the same core library.
@@ -193,7 +230,8 @@ management, generic VoWiFi calling/SMS.
 - v1.x: self-use single-card SOCKS5/HTTP proxy bound to whichever cellular
   interface is currently active (explicitly not the multi-tenant/pool
   feature described in Non-Goals).
-- v2: multi-device management, labels, queues, and aggregation.
+- v2: human-friendly device labels/nicknames (beyond the raw serial/USB
+  path), per-device queues, and cross-device aggregation views.
 - v3: VoWiFi/IMS status diagnostics and log collection only.
 - v4: advanced data routing and per-interface outbound testing.
 
@@ -231,12 +269,26 @@ knowing about if you're bringing up your own hardware — see
   `lpac_path` at it.
 - `sms_allowed_numbers` can be managed without hand-editing the config file:
   `euiccbridge sms allowlist add/remove/list --number <number> --json`.
-- Scheduled SMS sync: `scripts/euiccbridge-sms-sync.service` + `.timer` (copy
-  both to `/etc/systemd/system/`, `systemctl daemon-reload`,
+- Scheduled SMS sync, single device: `scripts/euiccbridge-sms-sync.service` +
+  `.timer` (copy both to `/etc/systemd/system/`, `systemctl daemon-reload`,
   `systemctl enable --now euiccbridge-sms-sync.timer`). Runs
   `euiccbridge sms sync` every 30s by default; adjust `OnUnitActiveSec` in
   the `.timer` file to match `sms_poll_interval_seconds` if you change that
   config value.
+- Scheduled SMS sync, multiple devices: the plain service above has no
+  `--device`, so with more than one physical device attached it fails
+  every run (`"N devices found but none selected"`) instead of silently
+  syncing the wrong one. Use the templated units instead --
+  `scripts/euiccbridge-sms-sync@.service` + `@.timer` -- one instance per
+  device, named after its `device list` label:
+  ```bash
+  systemctl enable --now euiccbridge-sms-sync@5-3.timer
+  systemctl enable --now euiccbridge-sms-sync@5-2.timer
+  ```
+  Since device labels can be a USB bus-port path (when the hardware
+  reports no serial number), replugging a device into a different port
+  changes its label -- re-check `device list` and re-enable the timer
+  under the new label if that happens.
 - `scripts/sms_notify.py` is a separate, optional consumer script
   (deliberately **not** part of the `euiccbridge` package — it's
   policy/orchestration, reading the stable CLI JSON contract, not a

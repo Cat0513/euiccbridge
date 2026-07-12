@@ -24,8 +24,9 @@ class DoctorHealthyTests(unittest.TestCase):
     @patch("euiccbridge.core.doctor.os.stat")
     @patch("euiccbridge.core.doctor._read_raw_ip", return_value="Y")
     @patch("euiccbridge.core.doctor.discover_cellular_interfaces", return_value=["wwan0"])
+    @patch("euiccbridge.core.doctor.discover_devices", return_value=[{"label": "1-1", "serial": None, "usb_path": "1-1", "at_ports": ["/dev/ttyUSB2"], "qmi_devices": ["/dev/cdc-wdm0"], "interfaces": ["wwan0"]}])
     def test_all_checks_pass(
-        self, _ifaces, _raw_ip, mock_stat, _access, _ports, _at_port, _qmi_devs, _qmi_working, _cmd_exists, mock_run_lpac, _euid, _vohive
+        self, _devices, _ifaces, _raw_ip, mock_stat, _access, _ports, _at_port, _qmi_devs, _qmi_working, _cmd_exists, mock_run_lpac, _euid, _vohive
     ):
         mock_run_lpac.return_value = CommandResult(args=["lpac"], returncode=0, stdout="{}", stderr="")
         mock_stat.return_value.st_mode = stat.S_IFCHR
@@ -70,7 +71,8 @@ class DoctorFailureTests(unittest.TestCase):
     @patch("euiccbridge.core.doctor.find_responsive_at_port", return_value="/dev/ttyUSB2")
     @patch("euiccbridge.core.doctor.discover_at_ports", return_value=["/dev/ttyUSB2"])
     @patch("euiccbridge.core.doctor.os.access", return_value=False)
-    def test_permission_denied_at_port(self, _access, _ports, _at_port, _qmi_devs, _qmi_working, mock_run_lpac, _cmd_exists):
+    @patch("euiccbridge.core.doctor.discover_devices", return_value=[{"label": "1-1", "serial": None, "usb_path": "1-1", "at_ports": ["/dev/ttyUSB2"], "qmi_devices": ["/dev/cdc-wdm0"], "interfaces": []}])
+    def test_permission_denied_at_port(self, _devices, _access, _ports, _at_port, _qmi_devs, _qmi_working, mock_run_lpac, _cmd_exists):
         mock_run_lpac.return_value = CommandResult(args=["lpac"], returncode=0, stdout="{}", stderr="")
         result = run_doctor(Config())
         at_check = _by_check(result, "at_port")
@@ -199,6 +201,42 @@ class DoctorFailureTests(unittest.TestCase):
         result = run_doctor(Config())
         check = _by_check(result, "qmi_raw_ip")
         self.assertEqual(check["status"], "warn")
+
+    @patch("euiccbridge.core.doctor.discover_at_ports", return_value=[])
+    @patch("euiccbridge.core.doctor.discover_qmi_devices", return_value=[])
+    @patch("euiccbridge.core.doctor.discover_devices")
+    def test_device_ambiguity_fails_when_multiple_devices_unpinned(self, mock_discover, _qmi_devs, _ports):
+        mock_discover.return_value = [
+            {"label": "5-2", "serial": None, "usb_path": "5-2", "at_ports": [], "qmi_devices": [], "interfaces": []},
+            {"label": "5-3", "serial": None, "usb_path": "5-3", "at_ports": [], "qmi_devices": [], "interfaces": []},
+        ]
+        result = run_doctor(Config())
+        check = _by_check(result, "device_ambiguity")
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("5-2", check["detail"])
+        self.assertIn("5-3", check["detail"])
+        self.assertFalse(result["ok"])
+
+    @patch("euiccbridge.core.doctor.discover_devices")
+    def test_device_ambiguity_passes_when_pinned(self, mock_discover):
+        mock_discover.return_value = [
+            {"label": "5-2", "serial": None, "usb_path": "5-2", "at_ports": [], "qmi_devices": [], "interfaces": []},
+            {"label": "5-3", "serial": None, "usb_path": "5-3", "at_ports": [], "qmi_devices": [], "interfaces": []},
+        ]
+        config = Config(at_port="/dev/ttyUSB3", qmi_device="/dev/cdc-wdm0")
+        result = run_doctor(config)
+        check = _by_check(result, "device_ambiguity")
+        self.assertEqual(check["status"], "pass")
+        # pinned means discover_devices shouldn't even need to be consulted
+        mock_discover.assert_not_called()
+
+    @patch("euiccbridge.core.doctor.discover_at_ports", return_value=[])
+    @patch("euiccbridge.core.doctor.discover_qmi_devices", return_value=[])
+    @patch("euiccbridge.core.doctor.discover_devices", return_value=[])
+    def test_device_ambiguity_passes_when_no_devices_found(self, _discover, _qmi_devs, _ports):
+        result = run_doctor(Config())
+        check = _by_check(result, "device_ambiguity")
+        self.assertEqual(check["status"], "pass")
 
 
 if __name__ == "__main__":

@@ -5,10 +5,12 @@ import stat
 from typing import Optional
 
 from .config import Config
-from .device import find_responsive_at_port
+from .device import find_responsive_at_port, resolve_device_config
 from .device_paths import discover_at_ports, discover_cellular_interfaces, discover_qmi_devices
+from .device_topology import discover_devices
 from .qmi import discover_working_qmi_device
 from .runner import command_exists, run_command
+from .security import SafetyError
 
 
 def _check(name: str, status: str, detail: str, hint: Optional[str] = None) -> dict:
@@ -153,10 +155,41 @@ def _check_qmi_raw_ip() -> dict:
     return _check("qmi_raw_ip", "pass", f"raw-ip mode confirmed: {[i for i, _ in results]}")
 
 
-def run_doctor(config: Optional[Config] = None) -> dict:
+def _check_device_ambiguity(config: Config) -> dict:
+    """More than one physical modem attached at once, with no pin/selection,
+    is a silent-wrong-data bug waiting to happen: `find_responsive_at_port`/
+    `discover_working_qmi_device` each independently pick "whichever
+    candidate responds first," with no guarantee they land on the same
+    physical device -- confirmed on real hardware to produce a `device
+    status` response mixing fields from two different modems (SIM/ICCID
+    from one, home_network from the other). This check exists so that gets
+    caught here instead of by cross-referencing fields in the output by
+    hand."""
+    if config.at_port and config.qmi_device:
+        return _check("device_ambiguity", "pass", "at_port and qmi_device both pinned in config, no ambiguity possible")
+    devices = discover_devices()
+    if len(devices) <= 1:
+        return _check("device_ambiguity", "pass", f"{len(devices)} physical device(s) found")
+    labels = [d["label"] for d in devices]
+    return _check(
+        "device_ambiguity", "fail",
+        f"{len(devices)} distinct physical devices found ({labels}) but no device is pinned/selected",
+        "pass --device <label> (see `device list`), or pin at_port and qmi_device in config to one device's paths",
+    )
+
+
+def run_doctor(config: Optional[Config] = None, device: Optional[str] = None) -> dict:
     config = config or Config()
+    try:
+        config = resolve_device_config(config, device)
+    except SafetyError:
+        # let _check_device_ambiguity report this as a check result instead
+        # of doctor itself crashing -- diagnosing an ambiguous/unresolvable
+        # device selection is exactly what doctor is for.
+        pass
     lpac_check = _check_lpac(config)
     checks = [
+        _check_device_ambiguity(config),
         _check_at_port(config),
         _check_qmi(config),
         _check_qmicli(),

@@ -126,6 +126,7 @@ def sms_sync(config: Optional[Config] = None) -> dict:
             item["status"],
             decoded.timestamp,
             part_count=item["part_count"],
+            device_label=config.device_label,
         )
         for index in item["indexes"]:
             run_at(at_port, f"AT+CMGD={index}", timeout=5)
@@ -149,7 +150,7 @@ def list_sms(
         if not sync_result.get("ok"):
             return sync_result
 
-    rows = sms_store.query_messages(config.sms_db_path, limit=limit, since_id=since_id)
+    rows = sms_store.query_messages(config.sms_db_path, limit=limit, since_id=since_id, device_label=config.device_label)
     if reveal:
         audit_event("sms.list", "revealed", {"count": len(rows)}, config.audit_path)
     messages = [
@@ -162,6 +163,7 @@ def list_sms(
             "text": row["text"] if reveal else "REDACTED",
             "text_length": len(row["text"]),
             "part_count": row["part_count"],
+            "device_label": row["device_label"],
         }
         for row in rows
     ]
@@ -194,7 +196,7 @@ def send_sms(number: str, text: str, config: Optional[Config] = None, *, confirm
     require_confirm(confirm, "SMS send")
     ensure_allowlisted_number(number, config.sms_allowed_numbers)
 
-    sent_today = sms_store.count_sent_since(config.sms_db_path, _start_of_local_day())
+    sent_today = sms_store.count_sent_since(config.sms_db_path, _start_of_local_day(), device_label=config.device_label)
     if sent_today >= config.sms_daily_limit:
         raise SafetyError(f"SMS daily limit reached ({sent_today}/{config.sms_daily_limit})")
 
@@ -211,12 +213,12 @@ def send_sms(number: str, text: str, config: Optional[Config] = None, *, confirm
             raw = _send_pdu_at(at_port, pdu_hex, tpdu_len)
             if not (re.search(r"\+CMGS:\s*\d+", raw) and "ERROR" not in raw):
                 audit_event("sms.send", "failed", {"number": masked_number}, config.audit_path)
-                sms_store.insert_outgoing(config.sms_db_path, number, text, "failed", part_count=len(pdus))
+                sms_store.insert_outgoing(config.sms_db_path, number, text, "failed", part_count=len(pdus), device_label=config.device_label)
                 return {"ok": False, "number": masked_number, "error": "modem did not confirm delivery"}
     except OSError as exc:
         audit_event("sms.send", "port_error", {"number": masked_number}, config.audit_path)
         return {"ok": False, "error": f"failed to open {at_port}: {exc}"}
 
     audit_event("sms.send", "sent", {"number": masked_number}, config.audit_path)
-    sms_store.insert_outgoing(config.sms_db_path, number, text, "sent", part_count=len(pdus))
+    sms_store.insert_outgoing(config.sms_db_path, number, text, "sent", part_count=len(pdus), device_label=config.device_label)
     return {"ok": True, "number": masked_number, "parts": len(pdus)}

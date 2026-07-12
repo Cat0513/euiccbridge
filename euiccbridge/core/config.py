@@ -19,6 +19,15 @@ class Config:
     at_port: Optional[str] = None
     qmi_device: Optional[str] = None
     interface: Optional[str] = None
+    # Fallback for `--device` when it's omitted and more than one physical
+    # device is attached -- a label from `device list` (USB serial if the
+    # hardware reports one, otherwise its USB bus-port path e.g. "5-3").
+    default_device: Optional[str] = None
+    # Set by resolve_device_config() when it resolves a --device/
+    # default_device selection against discover_devices(); used to tag SMS
+    # rows and scope the daily send limit per physical device rather than
+    # globally. Not meant to be hand-edited in a single-device config.
+    device_label: Optional[str] = None
     sms_allowed_numbers: List[str] = field(default_factory=list)
     sms_daily_limit: int = 5
     sms_storage: str = "ME"

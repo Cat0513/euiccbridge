@@ -80,6 +80,65 @@ class SmsStoreTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_device_label_is_stored_and_filterable(self):
+        insert_incoming(self.db_path, "10086", "from A", "received_read", None, device_label="5-3")
+        insert_incoming(self.db_path, "10086", "from B", "received_read", None, device_label="5-2")
+        insert_incoming(self.db_path, "10086", "unlabeled", "received_read", None)
+        # a device filter matches that device's own rows, plus untagged (NULL)
+        # history that predates multi-device support -- never another
+        # device's own tagged rows.
+        by_a = query_messages(self.db_path, device_label="5-3")
+        self.assertEqual({m["text"] for m in by_a}, {"from A", "unlabeled"})
+        by_b = query_messages(self.db_path, device_label="5-2")
+        self.assertEqual({m["text"] for m in by_b}, {"from B", "unlabeled"})
+        # no filter (single-device / device_label=None) returns everything, unchanged behavior
+        self.assertEqual(len(query_messages(self.db_path)), 3)
+
+    def test_count_sent_since_is_scoped_per_device(self):
+        now = int(time.time())
+        insert_outgoing(self.db_path, "10086", "a", "sent", device_label="5-3")
+        insert_outgoing(self.db_path, "10086", "b", "sent", device_label="5-3")
+        insert_outgoing(self.db_path, "10086", "c", "sent", device_label="5-2")
+        self.assertEqual(count_sent_since(self.db_path, now - 10, device_label="5-3"), 2)
+        self.assertEqual(count_sent_since(self.db_path, now - 10, device_label="5-2"), 1)
+        # no device_label given (single-device mode): global count across everything, unchanged behavior
+        self.assertEqual(count_sent_since(self.db_path, now - 10), 3)
+
+    def test_migration_adds_device_label_to_pre_existing_db(self):
+        # simulate a DB created before device_label existed
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """
+            CREATE TABLE sms_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                direction TEXT NOT NULL,
+                number TEXT NOT NULL,
+                text TEXT NOT NULL,
+                status TEXT,
+                device_timestamp TEXT,
+                ingested_at INTEGER NOT NULL,
+                part_count INTEGER NOT NULL DEFAULT 1
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO sms_messages (direction, number, text, status, device_timestamp, ingested_at, part_count) "
+            "VALUES ('in', '10086', 'pre-migration', 'received_read', NULL, ?, 1)",
+            (int(time.time()),),
+        )
+        conn.commit()
+        conn.close()
+
+        messages = query_messages(self.db_path)
+        self.assertEqual(len(messages), 1)
+        self.assertIsNone(messages[0]["device_label"])  # old rows can't be retroactively attributed
+        # and the DB is now usable for new, device-attributed rows too -- the
+        # pre-migration (untagged) row still shows up under a device filter,
+        # it isn't orphaned by switching to multi-device mode
+        insert_incoming(self.db_path, "10086", "post-migration", "received_read", None, device_label="5-3")
+        by_device = query_messages(self.db_path, device_label="5-3")
+        self.assertEqual({m["text"] for m in by_device}, {"pre-migration", "post-migration"})
+
     def test_writer_and_reader_do_not_block_each_other_under_wal(self):
         insert_incoming(self.db_path, "10086", "one", "received_read", None)
         writer = sqlite3.connect(self.db_path, timeout=0)

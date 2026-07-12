@@ -1,3 +1,4 @@
+import dataclasses
 import os
 import tempfile
 import unittest
@@ -189,6 +190,30 @@ class SmsSendTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["text"], "hi")
         self.assertEqual(rows[0]["status"], "sent")
+
+    @patch("euiccbridge.core.sms._send_pdu_at", return_value="+CMGS: 12\r\nOK\r\n")
+    @patch("euiccbridge.core.sms.run_at")
+    @patch("euiccbridge.core.sms.find_responsive_at_port", return_value="/dev/fakeAT")
+    def test_send_tags_message_with_device_label(self, _find_port, _run_at, _send_pdu):
+        self.config = dataclasses.replace(self.config, device_label="5-3")
+        send_sms("10086", "hi", self.config, confirm=True)
+        rows = query_messages(self.config.sms_db_path, direction="out")
+        self.assertEqual(rows[0]["device_label"], "5-3")
+
+    @patch("euiccbridge.core.sms._send_pdu_at", return_value="+CMGS: 12\r\nOK\r\n")
+    @patch("euiccbridge.core.sms.run_at")
+    @patch("euiccbridge.core.sms.find_responsive_at_port", return_value="/dev/fakeAT")
+    def test_daily_limit_is_independent_per_device(self, _find_port, _run_at, _send_pdu):
+        # sms_daily_limit=2 in setUp; two devices should each get their own
+        # 2-message budget rather than sharing one global counter.
+        config_a = dataclasses.replace(self.config, device_label="5-3")
+        config_b = dataclasses.replace(self.config, device_label="5-2")
+        self.assertTrue(send_sms("10086", "a1", config_a, confirm=True)["ok"])
+        self.assertTrue(send_sms("10086", "a2", config_a, confirm=True)["ok"])
+        with self.assertRaises(SafetyError):
+            send_sms("10086", "a3", config_a, confirm=True)  # device 5-3 hit its own limit
+        # device 5-2 hasn't sent anything yet, so it isn't affected by 5-3's limit
+        self.assertTrue(send_sms("10086", "b1", config_b, confirm=True)["ok"])
 
     @patch("euiccbridge.core.sms._send_pdu_at", return_value="ERROR\r\n")
     @patch("euiccbridge.core.sms.run_at")

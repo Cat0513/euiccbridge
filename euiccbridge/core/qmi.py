@@ -51,14 +51,21 @@ def parse_home_network(text: str) -> dict:
     }
 
 
-def discover_working_qmi_device(config: Optional[Config] = None) -> Optional[str]:
-    config = config or Config()
-    candidates = [config.qmi_device] if config.qmi_device else discover_qmi_devices()
+def find_working_qmi_device_among(candidates) -> Optional[str]:
+    """Probe a specific list of QMI device candidates (e.g. one physical
+    device's own /dev/cdc-wdm*, from `device_topology.discover_devices()`)
+    rather than every QMI device on the system."""
     for device in [candidate for candidate in candidates if candidate]:
         output = _qmicli(device, "--dms-get-ids", timeout=8)
         if "IMEI:" in output:
             return device
-    return candidates[0] if candidates else None
+    return None
+
+
+def discover_working_qmi_device(config: Optional[Config] = None) -> Optional[str]:
+    config = config or Config()
+    candidates = [config.qmi_device] if config.qmi_device else discover_qmi_devices()
+    return find_working_qmi_device_among(candidates) or (candidates[0] if candidates else None)
 
 
 def get_qmi_status(config: Optional[Config] = None, *, redact: bool = True) -> dict:

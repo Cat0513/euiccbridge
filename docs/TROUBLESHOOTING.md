@@ -235,3 +235,37 @@ overridable for other rebranded-chipset devices.
 If this is a VM with USB passthrough, expect the passthrough to drop when
 the module reboots and re-enumerates under its new identity -- you'll
 likely need to re-attach it in your hypervisor's USB panel afterward.
+
+## `device status` returns fields that don't match each other (mixed data from two modems)
+
+**Symptom:** with more than one physical modem attached, `device status`
+returns internally inconsistent output -- for example `sim.iccid` matching
+one SIM while `qmi.home_network` matches a different SIM's carrier, or
+`radio` registration info from a network neither SIM's home carrier is on.
+Nothing errors; the response just doesn't hold together under
+cross-referencing.
+
+**Why:** AT port and QMI device were discovered and selected
+*independently* -- each picked "whichever candidate responds first," with
+no guarantee both picks were the same physical device. With two modems
+attached, `/dev/ttyUSB*` numbering interleaves between them (not grouped
+by device), so the two independent picks landing on different physical
+units is a real, reproducible outcome, not an edge case.
+
+**Fix:** `euiccbridge device list` groups discovered AT ports/QMI devices/
+network interfaces by physical device, correlating them via Linux USB
+topology (sysfs) rather than treating them as flat independent lists. Pass
+`--device <label>` (or set `default_device` in config) to pin every
+subcommand to one specific physical device; running any command with more
+than one device attached and no selection now fails explicitly instead of
+guessing.
+
+**Correlation key note:** the ideal key is the device's USB serial number
+(`/sys/bus/usb/devices/<bus-port>/serial`), which survives being replugged
+into a different port. Several rebranded/OEM modules (including the
+DJI-rebranded Quectel EC25 units this was validated against) report no
+serial at all -- `euiccbridge` falls back to the USB bus-port path (e.g.
+`5-3`) in that case, which is stable across reboots but **not** across
+physically moving the device to a different USB port. If you rely on
+`default_device` in config, check `device list` again after replugging
+anything.

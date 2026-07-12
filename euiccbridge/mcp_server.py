@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from .core.config import add_sms_allowlist_number, list_sms_allowlist, load_config, remove_sms_allowlist_number
 from .core.data import diagnose_data_connection
-from .core.device import get_device_status
+from .core.device import get_device_status, resolve_device_config
+from .core.device_topology import discover_devices
 from .core.doctor import run_doctor
 from .core.esim import esim_delete, esim_disable, esim_download, esim_enable, esim_info, esim_list, esim_switch
 from .core.sms import list_sms, send_sms, sms_sync
@@ -15,55 +16,67 @@ def main() -> None:
         raise SystemExit("Install with `pip install '.[mcp]'` to run the MCP server") from exc
 
     mcp = FastMCP("EuiccBridge")
-    config = load_config()
+    base_config = load_config()
+
+    def _resolved(device: str = ""):
+        # Resolves fresh per call (not cached on the server) so a device
+        # unplugged/replugged between calls, or a different `device` label
+        # per call, is always picked up -- same selection logic and same
+        # "raise instead of silently guessing when ambiguous" behavior as
+        # the CLI's --device flag.
+        return resolve_device_config(base_config, device or None)
 
     @mcp.tool()
-    def doctor_tool() -> dict:
-        return run_doctor(config)
+    def list_devices_tool() -> dict:
+        return {"ok": True, "devices": discover_devices()}
 
     @mcp.tool()
-    def get_device_status_tool() -> dict:
-        return get_device_status(config)
+    def doctor_tool(device: str = "") -> dict:
+        return run_doctor(base_config, device=device or None)
 
     @mcp.tool()
-    def get_data_diagnosis(apn: str = "") -> dict:
-        return diagnose_data_connection(config, apn or None)
+    def get_device_status_tool(device: str = "") -> dict:
+        return get_device_status(_resolved(device))
 
     @mcp.tool()
-    def get_euicc_info(reveal: bool = False) -> dict:
-        return esim_info(config, reveal=reveal)
+    def get_data_diagnosis(apn: str = "", device: str = "") -> dict:
+        return diagnose_data_connection(_resolved(device), apn or None)
 
     @mcp.tool()
-    def list_esim_profiles(reveal: bool = False) -> dict:
-        return esim_list(config, reveal=reveal)
+    def get_euicc_info(reveal: bool = False, device: str = "") -> dict:
+        return esim_info(_resolved(device), reveal=reveal)
 
     @mcp.tool()
-    def download_esim_profile(activation_code: str, confirm: bool = False) -> dict:
-        return esim_download(activation_code, config, confirm=confirm)
+    def list_esim_profiles(reveal: bool = False, device: str = "") -> dict:
+        return esim_list(_resolved(device), reveal=reveal)
 
     @mcp.tool()
-    def enable_esim_profile(iccid: str, confirm: bool = False) -> dict:
-        return esim_enable(iccid, config, confirm=confirm)
+    def download_esim_profile(activation_code: str, confirm: bool = False, device: str = "") -> dict:
+        return esim_download(activation_code, _resolved(device), confirm=confirm)
 
     @mcp.tool()
-    def disable_esim_profile(iccid: str, confirm: bool = False) -> dict:
-        return esim_disable(iccid, config, confirm=confirm)
+    def enable_esim_profile(iccid: str, confirm: bool = False, device: str = "") -> dict:
+        return esim_enable(iccid, _resolved(device), confirm=confirm)
 
     @mcp.tool()
-    def switch_esim_profile(iccid: str, confirm: bool = False) -> dict:
-        return esim_switch(iccid, config, confirm=confirm)
+    def disable_esim_profile(iccid: str, confirm: bool = False, device: str = "") -> dict:
+        return esim_disable(iccid, _resolved(device), confirm=confirm)
 
     @mcp.tool()
-    def delete_esim_profile(iccid: str, confirm: bool = False, force: bool = False) -> dict:
-        return esim_delete(iccid, config, confirm=confirm, force=force)
+    def switch_esim_profile(iccid: str, confirm: bool = False, device: str = "") -> dict:
+        return esim_switch(iccid, _resolved(device), confirm=confirm)
 
     @mcp.tool()
-    def list_sms_tool(sync: bool = True, reveal: bool = False, since_id: int | None = None) -> dict:
-        return list_sms(config, sync=sync, reveal=reveal, since_id=since_id)
+    def delete_esim_profile(iccid: str, confirm: bool = False, force: bool = False, device: str = "") -> dict:
+        return esim_delete(iccid, _resolved(device), confirm=confirm, force=force)
 
     @mcp.tool()
-    def sync_sms_tool() -> dict:
-        return sms_sync(config)
+    def list_sms_tool(sync: bool = True, reveal: bool = False, since_id: int | None = None, device: str = "") -> dict:
+        return list_sms(_resolved(device), sync=sync, reveal=reveal, since_id=since_id)
+
+    @mcp.tool()
+    def sync_sms_tool(device: str = "") -> dict:
+        return sms_sync(_resolved(device))
 
     @mcp.tool()
     def list_sms_allowlist_tool() -> dict:
@@ -78,8 +91,8 @@ def main() -> None:
         return remove_sms_allowlist_number(number)
 
     @mcp.tool()
-    def send_sms_tool(number: str, text: str, confirm: bool = False) -> dict:
-        return send_sms(number, text, config, confirm=confirm)
+    def send_sms_tool(number: str, text: str, confirm: bool = False, device: str = "") -> dict:
+        return send_sms(number, text, _resolved(device), confirm=confirm)
 
     mcp.run()
 

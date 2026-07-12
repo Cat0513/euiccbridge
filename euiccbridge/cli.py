@@ -6,7 +6,8 @@ import sys
 
 from .core.config import add_sms_allowlist_number, list_sms_allowlist, load_config, remove_sms_allowlist_number
 from .core.data import diagnose_data_connection, test_interface_connectivity
-from .core.device import get_device_status
+from .core.device import get_device_status, resolve_device_config
+from .core.device_topology import discover_devices
 from .core.doctor import run_doctor
 from .core.esim import esim_delete, esim_disable, esim_download, esim_enable, esim_info, esim_list, esim_switch
 from .core.security import SafetyError
@@ -34,6 +35,9 @@ def _print_lpac_progress_line(line: str) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="euiccbridge")
     parser.add_argument("--config", help="Path to config.json")
+    parser.add_argument(
+        "--device", help="Select which physical device to target when more than one is attached (see `device list`)"
+    )
     sub = parser.add_subparsers(dest="area", required=True)
 
     doctor = sub.add_parser("doctor")
@@ -41,6 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     device = sub.add_parser("device")
     device_sub = device.add_subparsers(dest="command", required=True)
+    device_sub.add_parser("list").add_argument("--json", action="store_true")
     device_status = device_sub.add_parser("status")
     device_status.add_argument("--json", action="store_true")
     device_status.add_argument("--no-redact", action="store_true")
@@ -104,7 +109,10 @@ def main(argv: list[str] | None = None) -> int:
     config = load_config(args.config)
     try:
         if args.area == "doctor":
-            return print_result(run_doctor(config), args.json)
+            return print_result(run_doctor(config, device=args.device), args.json)
+        if args.area == "device" and args.command == "list":
+            return print_result({"ok": True, "devices": discover_devices()}, args.json)
+        config = resolve_device_config(config, args.device)
         if args.area == "device" and args.command == "status":
             return print_result(get_device_status(config, redact=not args.no_redact), args.json)
         if args.area == "esim":
