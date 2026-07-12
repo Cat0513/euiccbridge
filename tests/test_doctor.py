@@ -1,3 +1,4 @@
+import stat
 import unittest
 from unittest.mock import patch
 
@@ -20,10 +21,14 @@ class DoctorHealthyTests(unittest.TestCase):
     @patch("euiccbridge.core.doctor.find_responsive_at_port", return_value="/dev/ttyUSB2")
     @patch("euiccbridge.core.doctor.discover_at_ports", return_value=["/dev/ttyUSB2"])
     @patch("euiccbridge.core.doctor.os.access", return_value=True)
+    @patch("euiccbridge.core.doctor.os.stat")
+    @patch("euiccbridge.core.doctor._read_raw_ip", return_value="Y")
+    @patch("euiccbridge.core.doctor.discover_cellular_interfaces", return_value=["wwan0"])
     def test_all_checks_pass(
-        self, _access, _ports, _at_port, _qmi_devs, _qmi_working, _cmd_exists, mock_run_lpac, _euid, _vohive
+        self, _ifaces, _raw_ip, mock_stat, _access, _ports, _at_port, _qmi_devs, _qmi_working, _cmd_exists, mock_run_lpac, _euid, _vohive
     ):
         mock_run_lpac.return_value = CommandResult(args=["lpac"], returncode=0, stdout="{}", stderr="")
+        mock_stat.return_value.st_mode = stat.S_IFCHR
         result = run_doctor(Config())
         self.assertTrue(result["ok"])
         self.assertTrue(all(c["status"] == "pass" for c in result["checks"]))
@@ -113,6 +118,70 @@ class DoctorFailureTests(unittest.TestCase):
         vohive_check = _by_check(result, "vohive")
         self.assertEqual(vohive_check["status"], "warn")
         self.assertIn("stop", vohive_check["hint"])
+
+    @patch("euiccbridge.core.doctor.os.stat")
+    @patch("euiccbridge.core.doctor.discover_working_qmi_device", return_value="/dev/cdc-wdm0")
+    @patch("euiccbridge.core.doctor.discover_qmi_devices", return_value=["/dev/cdc-wdm0"])
+    @patch("euiccbridge.core.doctor.find_responsive_at_port", return_value="/dev/ttyUSB2")
+    @patch("euiccbridge.core.doctor.discover_at_ports", return_value=["/dev/ttyUSB2"])
+    def test_device_node_corrupted_into_regular_file(self, _ports, _at_port, _qmi_devs, _qmi_working, mock_stat):
+        """The real failure mode this check exists for: USB re-enumeration
+        corrupted a device path into a plain regular file. stat succeeds
+        (the path exists) but it's not a character device."""
+        mock_stat.return_value.st_mode = stat.S_IFREG
+        result = run_doctor(Config())
+        self.assertFalse(result["ok"])
+        check = _by_check(result, "device_node_types")
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("/dev/ttyUSB2", check["detail"])
+
+    @patch("euiccbridge.core.doctor.os.stat")
+    @patch("euiccbridge.core.doctor.discover_working_qmi_device", return_value="/dev/cdc-wdm0")
+    @patch("euiccbridge.core.doctor.discover_qmi_devices", return_value=["/dev/cdc-wdm0"])
+    @patch("euiccbridge.core.doctor.find_responsive_at_port", return_value="/dev/ttyUSB2")
+    @patch("euiccbridge.core.doctor.discover_at_ports", return_value=["/dev/ttyUSB2"])
+    def test_device_node_types_pass_when_char_devices(self, _ports, _at_port, _qmi_devs, _qmi_working, mock_stat):
+        mock_stat.return_value.st_mode = stat.S_IFCHR
+        result = run_doctor(Config())
+        check = _by_check(result, "device_node_types")
+        self.assertEqual(check["status"], "pass")
+
+    @patch("euiccbridge.core.doctor.discover_at_ports", return_value=[])
+    @patch("euiccbridge.core.doctor.discover_qmi_devices", return_value=[])
+    def test_device_node_types_warn_when_nothing_to_check(self, _qmi_devs, _ports):
+        result = run_doctor(Config())
+        check = _by_check(result, "device_node_types")
+        self.assertEqual(check["status"], "warn")
+
+    @patch("euiccbridge.core.doctor._read_raw_ip", return_value="N")
+    @patch("euiccbridge.core.doctor.discover_cellular_interfaces", return_value=["wwp0s3u3i4"])
+    @patch("euiccbridge.core.doctor.discover_at_ports", return_value=[])
+    @patch("euiccbridge.core.doctor.discover_qmi_devices", return_value=[])
+    def test_qmi_raw_ip_warns_when_ethernet_mode(self, _qmi_devs, _ports, _ifaces, _raw_ip):
+        result = run_doctor(Config())
+        check = _by_check(result, "qmi_raw_ip")
+        self.assertEqual(check["status"], "warn")
+        self.assertIn("wwp0s3u3i4", check["detail"])
+        self.assertIn("udev", check["hint"])
+        # a warn here shouldn't fail the overall doctor run on its own
+        self.assertNotIn("qmi_raw_ip", [c["check"] for c in result["checks"] if c["status"] == "fail"])
+
+    @patch("euiccbridge.core.doctor._read_raw_ip", return_value="Y")
+    @patch("euiccbridge.core.doctor.discover_cellular_interfaces", return_value=["wwp0s3u3i4"])
+    @patch("euiccbridge.core.doctor.discover_at_ports", return_value=[])
+    @patch("euiccbridge.core.doctor.discover_qmi_devices", return_value=[])
+    def test_qmi_raw_ip_pass_when_raw_ip_mode(self, _qmi_devs, _ports, _ifaces, _raw_ip):
+        result = run_doctor(Config())
+        check = _by_check(result, "qmi_raw_ip")
+        self.assertEqual(check["status"], "pass")
+
+    @patch("euiccbridge.core.doctor.discover_cellular_interfaces", return_value=[])
+    @patch("euiccbridge.core.doctor.discover_at_ports", return_value=[])
+    @patch("euiccbridge.core.doctor.discover_qmi_devices", return_value=[])
+    def test_qmi_raw_ip_warn_when_no_interfaces(self, _qmi_devs, _ports, _ifaces):
+        result = run_doctor(Config())
+        check = _by_check(result, "qmi_raw_ip")
+        self.assertEqual(check["status"], "warn")
 
 
 if __name__ == "__main__":

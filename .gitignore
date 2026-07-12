@@ -1,0 +1,25 @@
+# VM install media / backups -- not project source, not meant to be
+# published (see LICENSE note: some of this is a third party's closed
+# binary and must never be redistributed from this repo).
+*.iso
+*.zip
+docker/
+docker-compose*.yml
+Dockerfile.vohive-offline
+vm-transfer/
+dji-4g-vohive-mac-main/
+dji-4g-vohive-mac-main*
+vohive-vm-transfer.tar.gz
+*.applescript
+
+# OS / editor cruft
+.DS_Store
+**/.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+.pycache/
+*.egg-info/
+build/
+dist/

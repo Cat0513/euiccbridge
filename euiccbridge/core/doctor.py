@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import os
+import stat
 from typing import Optional
 
 from .config import Config
 from .device import find_responsive_at_port
-from .device_paths import discover_at_ports, discover_qmi_devices
+from .device_paths import discover_at_ports, discover_cellular_interfaces, discover_qmi_devices
 from .qmi import discover_working_qmi_device
 from .runner import command_exists, run_command
 
@@ -86,6 +87,65 @@ def _check_vohive() -> dict:
     return _check("vohive", "pass", "vohive.service is not active")
 
 
+def _check_device_node_types() -> dict:
+    """USB re-enumeration can, in rare cases, corrupt AT/QMI device paths
+    into plain regular files instead of character devices -- every command
+    against them then silently "succeeds" against a file instead of talking
+    to hardware. This check would have caught that immediately instead of
+    requiring a multi-step manual investigation."""
+    candidates = discover_at_ports() + discover_qmi_devices()
+    if not candidates:
+        return _check("device_node_types", "warn", "no AT/QMI device paths found to check")
+    bad = []
+    for path in candidates:
+        try:
+            mode = os.stat(path).st_mode
+        except OSError:
+            continue
+        if not stat.S_ISCHR(mode):
+            bad.append(path)
+    if bad:
+        return _check(
+            "device_node_types", "fail",
+            f"not character devices (likely corrupted): {bad}",
+            "recreate with mknod using the major:minor from /sys/class/tty/<name>/dev "
+            "(e.g. `mknod /dev/ttyUSB2 c 188 2`), then fix ownership/permissions to match a working port",
+        )
+    return _check("device_node_types", "pass", f"checked {len(candidates)} device path(s), all are proper character devices")
+
+
+def _read_raw_ip(interface: str) -> Optional[str]:
+    try:
+        with open(f"/sys/class/net/{interface}/qmi/raw_ip", "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def _check_qmi_raw_ip() -> dict:
+    """Ethernet-mode QMI WWAN interfaces rely on the driver faking ARP for
+    what's actually a point-to-point link; that faking isn't reliable on all
+    hardware and can silently break routing (gateway becomes unreachable)
+    with no error at the AT/QMI control layer. raw-ip mode also doesn't
+    persist across USB re-enumeration by itself."""
+    interfaces = discover_cellular_interfaces()
+    if not interfaces:
+        return _check("qmi_raw_ip", "warn", "no cellular interfaces found to check")
+    results = [(iface, _read_raw_ip(iface)) for iface in interfaces]
+    results = [(iface, value) for iface, value in results if value is not None]
+    if not results:
+        return _check("qmi_raw_ip", "warn", "no QMI raw-ip-capable interfaces found")
+    not_raw_ip = [iface for iface, value in results if value != "Y"]
+    if not_raw_ip:
+        return _check(
+            "qmi_raw_ip", "warn", f"not in raw-ip mode: {not_raw_ip}",
+            "switch with: ip link set <iface> down; echo Y > /sys/class/net/<iface>/qmi/raw_ip; "
+            "ip link set <iface> up -- consider a udev rule (ENV{ID_NET_DRIVER}==\"qmi_wwan\", "
+            "ATTR{qmi/raw_ip}=\"Y\") scoped to your modem's VID:PID so it survives reconnects",
+        )
+    return _check("qmi_raw_ip", "pass", f"raw-ip mode confirmed: {[i for i, _ in results]}")
+
+
 def run_doctor(config: Optional[Config] = None) -> dict:
     config = config or Config()
     lpac_check = _check_lpac(config)
@@ -97,6 +157,8 @@ def run_doctor(config: Optional[Config] = None) -> dict:
         _check_lpac_backend(config, lpac_present=lpac_check["status"] == "pass"),
         _check_permissions(),
         _check_vohive(),
+        _check_device_node_types(),
+        _check_qmi_raw_ip(),
     ]
     ok = all(c["status"] != "fail" for c in checks)
     return {"ok": ok, "checks": checks}

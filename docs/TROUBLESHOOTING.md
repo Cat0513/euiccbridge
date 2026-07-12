@@ -1,0 +1,188 @@
+# Troubleshooting
+
+Hardware-level failure modes found and fixed during real-hardware validation
+of this project, generalized for anyone hitting the same class of issue on
+similar USB cellular modems (Quectel EC25/EG25-class and comparable QMI
+devices).
+
+## `device status`/`data diagnose` fails with "AT port opened but no AT responses were received"
+
+**Symptom:** everything was working, then after a VM restart, host sleep/wake,
+or any event that causes the USB modem to disconnect and reconnect, AT
+commands stop getting any response at all -- not a permission error, not a
+timeout with partial output, just nothing.
+
+**Check this first:**
+
+```bash
+ls -l /dev/ttyUSB*
+```
+
+A healthy AT port looks like:
+
+```
+crw-rw---- 1 root dialout 188, 2 ... /dev/ttyUSB2
+```
+
+If instead you see a **regular file** (`-rw-r--r--` or similar, note the
+leading `-` instead of `c`), the device node is corrupted -- something has
+been writing to that path as if it were a plain file instead of talking to a
+character device.
+
+**Why this happens:** if a process keeps trying to open an AT port on a
+fixed interval (a polling loop, a systemd timer, etc.) and the USB device
+disconnects, some environments will let a write to the now-missing path
+create a plain file instead of failing outright. When the device reconnects
+and the kernel recreates the real character device, whatever kept polling
+during the gap may have already left a regular file sitting at that path,
+which can then shadow or get confused with the real device node depending on
+exactly how/when it happened. The kernel itself usually recreates the device
+correctly on reconnect (verify with `dmesg | tail -40` -- look for `GSM modem
+... converter now attached to ttyUSBn` lines); the corruption is downstream
+of that.
+
+**Fix:**
+
+```bash
+# stop anything that polls the AT port on an interval first
+rm -f /dev/ttyUSB2   # the corrupted path
+cat /sys/class/tty/ttyUSB2/dev   # e.g. "188:2" -- major:minor
+mknod /dev/ttyUSB2 c 188 2
+chown root:dialout /dev/ttyUSB2
+chmod 660 /dev/ttyUSB2
+```
+
+Plain `udevadm trigger` alone did **not** recreate the node in testing; you
+may need `udevadm trigger --action=add /sys/class/tty/ttyUSB2` first, and if
+that still doesn't work, `mknod` from the sysfs-reported major:minor is a
+reliable fallback that doesn't depend on udev re-processing the device.
+
+`euiccbridge doctor` checks for this directly (`device_node_types`) so you
+don't have to notice the symptom and work backwards to this cause by hand.
+
+## Data connection reports "healthy" but nothing actually routes
+
+**Symptom:** `AT+CGACT`/`AT+CGPADDR` (or `device status`'s `data` section)
+show a PDP session as active with an assigned IP, but pinging even the
+assigned gateway fails with `Destination Host Unreachable`, and no real
+traffic gets through.
+
+**Check this:**
+
+```bash
+cat /sys/class/net/<your-wwan-iface>/qmi/raw_ip
+```
+
+`N` means the interface is in **Ethernet/802.3 mode**: the `qmi_wwan`
+kernel driver is faking a MAC address and ARP responses for what is
+actually a point-to-point IP link over the air. That faking doesn't work
+reliably on all hardware/firmware combinations -- when it fails, the
+symptom is exactly "gateway unreachable," an L2 failure, not an APN or
+routing problem.
+
+**Fix:**
+
+```bash
+ip link set <iface> down
+echo Y > /sys/class/net/<iface>/qmi/raw_ip
+ip link set <iface> up
+ip addr add <assigned-ip>/32 dev <iface>
+ip route add default dev <iface> metric <something-lower-priority-than-your-primary-route>
+```
+
+Raw-ip mode is point-to-point, so unlike Ethernet mode you don't add a
+gateway IP to the route -- just `dev <iface>`.
+
+**This setting does not persist.** `raw_ip` is a runtime-only sysfs
+attribute; it resets to the driver default on every USB re-enumeration
+(unplug/replug, VM restart, a host sleep/wake that drops the passthrough).
+To make it stick, add a udev rule scoped to your modem's exact USB
+VID:PID (so a different modem you plug in later isn't affected):
+
+```
+SUBSYSTEM=="net", ACTION=="add", ENV{ID_NET_DRIVER}=="qmi_wwan", ENV{ID_VENDOR_ID}=="<vid>", ENV{ID_MODEL_ID}=="<pid>", ATTR{qmi/raw_ip}="Y"
+```
+
+A working example, scoped to a Quectel EC25/EG25-class modem
+(`2c7c:0125`), ships at `scripts/80-euiccbridge-qmi-rawip.rules`.
+
+Note on matching: an earlier attempt at this rule used
+`DRIVERS=="qmi_wwan"` + `ATTRS{idVendor}`/`ATTRS{idProduct}` and **did not
+match**. `DRIVERS==` walks parent devices looking for a sysfs `driver`
+symlink, which isn't reliable for `net`-subsystem devices. Use
+`ENV{ID_NET_DRIVER}`/`ENV{ID_VENDOR_ID}`/`ENV{ID_MODEL_ID}` instead -- these
+are the properties udev actually populates for network devices (inspect
+them yourself with `udevadm test /sys/class/net/<iface>`).
+
+**Also worth knowing:** point-to-point raw-ip interfaces frequently never
+drive `/sys/class/net/<iface>/operstate` to `"up"` even when fully
+connected -- they leave it at the default `"unknown"` because the driver
+doesn't implement `netif_carrier` tracking the way Ethernet drivers do. If
+you're writing your own health check against `operstate`, also check
+`/sys/class/net/<iface>/carrier` (`1` = actually up) rather than requiring
+a literal `"up"` string -- `euiccbridge`'s own `data diagnose` had exactly
+this bug (see `core/data.py`'s `_interface_is_up`).
+
+`euiccbridge doctor` checks raw-ip mode directly (`qmi_raw_ip`, a `warn`
+since some hardware may genuinely be fine in Ethernet mode -- this is a
+heuristic based on what broke on the hardware this project was validated
+against, not a universal rule).
+
+## DNS resolution returns a bogus IP for a specific domain, everything else works
+
+**Symptom:** `curl`/`getent hosts` for one specific domain returns an IP in
+the `198.18.0.0/15` range (RFC 2544 -- reserved exclusively for network
+benchmarking, never a real public service), and connecting to that IP times
+out or gives a certificate mismatch. Other domains resolve and connect
+fine.
+
+**What this means:** this is DNS injection on the network path -- some
+middlebox is answering DNS queries for that domain with a deliberately
+non-routable address, regardless of which resolver you actually asked
+(confirmed by querying a public resolver directly and still getting the
+bogus answer). This is not a local misconfiguration and not fixable by
+changing `/etc/resolv.conf`.
+
+**Diagnose the real IP** via DNS-over-HTTPS, which uses a different
+transport (port 443, not plain UDP/53) and is less commonly subject to the
+same injection:
+
+```bash
+curl -s 'https://1.1.1.1/dns-query?name=<domain>&type=A' -H 'accept: application/dns-json'
+curl -s 'https://8.8.8.8/resolve?name=<domain>&type=A'
+```
+
+If both agree on a real (non-`198.18.0.0/15`) IP, that's very likely the
+genuine address. You can then verify it's not a MITM by checking the
+certificate the server actually presents for that IP with the right SNI:
+
+```bash
+echo | openssl s_client -connect <real-ip>:443 -servername <domain> 2>/dev/null | openssl x509 -noout -subject -issuer
+```
+
+A subject/issuer that matches what you'd expect for that service (not some
+unrelated or clearly-fake certificate) is good evidence the real IP is
+genuine.
+
+**Workaround for testing:** `curl --resolve <domain>:443:<real-ip>` bypasses
+the poisoned DNS answer for a single request without touching system
+config. For something that needs to work unattended (not just a one-off
+manual test), an `/etc/hosts` entry or a properly-scoped local DNS override
+is the equivalent persistent fix -- but note this only helps tools that do
+their own DNS resolution through the normal system resolver path; a program
+linked directly against a networking library (see below) may not even go
+through that path the way you'd expect.
+
+**Gotcha if the failing tool is `lpac` (or anything else statically/dynamically
+linked against `libcurl`, not shelling out to the `curl` CLI binary):**
+environment variables like `CURL_CA_BUNDLE` are read by the **`curl` CLI
+tool's own argument-parsing code**, not by `libcurl` itself. A program that
+links `libcurl.so` directly (check with `ldd <binary> | grep curl`) will
+ignore `CURL_CA_BUNDLE` entirely. If you need to inject trust for such a
+program, look at OpenSSL-layer environment variables instead (`SSL_CERT_FILE`,
+`SSL_CERT_DIR`) which are read at the TLS-library level and are more likely
+to apply regardless of whether the calling program is the `curl` CLI tool or
+a different program linked against the same TLS stack -- though this isn't
+guaranteed either; the reliable fix is still resolving the DNS-injection
+problem upstream (different network path) rather than working around it
+downstream.
