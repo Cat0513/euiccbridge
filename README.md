@@ -410,9 +410,10 @@ python3 scripts/sms_notify.py scripts/sms_notify.config.example.json
 **v1 Scope is now fully covered**, including `esim delete` (real-hardware
 validated: deleted the no-longer-needed `ESIM_ACCESS_CARRIER` Profile,
 `iccid` ending `...5785`, `ok: true`, `esim list` dropped from 3 Profiles to
-2). The only remaining gap is `data test`'s live public-connectivity path,
-parked on real-world roaming cost (see below) — everything else in v1 Scope
-is both unit-tested and real-hardware validated.
+2) and `data test`'s live public-connectivity path (see below — validated
+once the `BillionConnect` data-only Profile had spare allowance to spend on
+it). Every v1 Scope item is now both unit-tested and real-hardware
+validated.
 
 - `esim download` real-hardware resolution: two free/test SM-DP+ servers
   (Google's official Android eSIM test profile at `prod.smdp-plus.rsp.goog`,
@@ -463,9 +464,93 @@ is both unit-tested and real-hardware validated.
   specifically because `esim switch --iccid` needs a full ICCID and there
   was previously no supported way to get one short of a raw `lpac profile
   list` call outside the CLI. 4 new unit tests, real-hardware validated.
-- `data test`'s actual public-connectivity success path — bringing
-  `wwp0s3u3i4` up would let it (and possibly unrelated background traffic)
-  consume real roaming data; deliberately not attempted. Still parked.
+- `data test`'s live public-connectivity path: real-hardware validated,
+  including two real bugs found and fixed along the way. Not attempted
+  earlier for cost reasons; the user explicitly greenlit it once on the
+  data-only `BillionConnect` Profile (500MB allowance, no SMS/voice, so no
+  cross-contamination risk with the SMS-capable `giffgaff` Profile).
+  - **Unrelated prerequisite fix**: `device status`/`data diagnose` started
+    failing entirely ("AT port opened but no AT responses were received")
+    right before this task. Root cause: a VM disconnect/reconnect event
+    earlier in this session (see `sms.db`/WAL section above) caused the USB
+    modem to fully re-enumerate; the kernel correctly recreated
+    `/dev/ttyUSB2`/`/dev/ttyUSB3` as character devices (confirmed via
+    `dmesg`), but the still-running 30s `euiccbridge-sms-sync.timer` kept
+    trying to open those paths every cycle throughout the ~9-minute gap
+    between disconnect and reconnect. Once the real device came back, the
+    open-without-O_CREAT calls should have simply failed against a missing
+    path, but somewhere in that sequence the paths ended up recreated as
+    **plain regular files** (containing literal accumulated AT command text
+    like `AT\r\rAT+CMGF=0\r\r...`) instead of proper char devices, and every
+    subsequent AT command silently "wrote" into that file instead of
+    talking to hardware. Fixed by: stop the timer, `rm` the bogus files,
+    `mknod` fresh char devices using the major:minor from
+    `/sys/class/tty/ttyUSB{2,3}/dev` (plain `udevadm trigger` did not
+    recreate them), restart the timer. AT communication confirmed restored
+    afterward. This class of failure (`ls -l /dev/ttyUSB*` showing `-rw-`
+    instead of `crw-`) is now a known signature worth checking for directly
+    if `device status` ever again fails with "no AT responses" after any
+    VM/USB disconconnect event.
+  - **Root cause of the actual connectivity failure**: `wwp0s3u3i4` was in
+    QMI **Ethernet/802.3 mode** (`/sys/class/net/wwp0s3u3i4/qmi/raw_ip` =
+    `N`) rather than **raw-IP mode** (`Y`). In Ethernet mode the `qmi_wwan`
+    driver fakes a MAC + ARP for a link that's actually a bare point-to-point
+    IP pipe over the air; that faking didn't work reliably here, so even
+    pinging the assigned gateway failed with "Destination Host Unreachable"
+    (an L2/ARP failure, not a routing or APN problem). Switching to raw-ip
+    mode (`ip link down` → `echo Y > .../qmi/raw_ip` → `ip link up` →
+    re-add the IP without a gateway, since point-to-point doesn't need ARP)
+    fixed it immediately — `ping -I wwp0s3u3i4 8.8.8.8` started working, and
+    a manual `curl --interface wwp0s3u3i4 --resolve ifconfig.me:443:<real-ip>`
+    (see the DNS-injection note below) got a real HTTP/2 200 back with a
+    real public IP. Root cause of *why* it was in Ethernet mode: `raw_ip` is
+    a runtime-only sysfs setting that resets to the driver default on every
+    USB re-enumeration; it had been set correctly once, manually, at some
+    point before this session, but was never made persistent — the same USB
+    disconnect/reconnect event that caused the device-node corruption above
+    also silently reset this.
+  - **Fixed to survive future reconnects**: added
+    `/etc/udev/rules.d/80-euiccbridge-qmi-rawip.rules` —
+    `SUBSYSTEM=="net", ACTION=="add", ENV{ID_NET_DRIVER}=="qmi_wwan", ENV{ID_VENDOR_ID}=="2c7c", ENV{ID_MODEL_ID}=="0125", ATTR{qmi/raw_ip}="Y"`.
+    Scoped to this exact modem's VID:PID so it can't affect some future
+    second/different modem. Note: an initial attempt using
+    `DRIVERS=="qmi_wwan"` + `ATTRS{idVendor}`/`ATTRS{idProduct}` **did not
+    match** — `DRIVERS==` walks parent devices looking for a sysfs `driver`
+    symlink, which doesn't work reliably for `net`-subsystem devices; the
+    `ENV{ID_NET_DRIVER}`/`ENV{ID_VENDOR_ID}`/`ENV{ID_MODEL_ID}` udev
+    properties (visible via `udevadm test /sys/class/net/wwp0s3u3i4`) are
+    the reliable match keys for this device class. Verified end-to-end with
+    `udevadm trigger --action=add` after manually resetting `raw_ip` back
+    to `N` — confirmed the rule flips it back to `Y` automatically. Verified
+    this doesn't affect SMS/eSIM: `sms sync` still returned `ok: true` with
+    `wwp0s3u3i4` in raw-ip mode, because SMS (AT port) and eSIM management
+    (QMI control channel) are physically separate USB interfaces from the
+    `wwp0s3u3i4` data-plane network interface that `raw_ip` governs.
+  - **Real bug found and fixed in `core/data.py`**: even after the above,
+    `diagnose_data_connection` still reported `interface_down` despite
+    `ping` proving the connection genuinely worked. Cause: raw-ip
+    point-to-point WWAN interfaces commonly never drive
+    `/sys/class/net/<iface>/operstate` to `"up"` — they leave it at the
+    RFC 2863 default `"unknown"` because the driver doesn't wire up
+    `netif_carrier` tracking the way Ethernet drivers do (confirmed on real
+    hardware: `operstate` read `unknown`, `carrier` read `1`, and the
+    interface was fully functional). The original check only accepted a
+    literal `"up"`. Fixed by adding `_interface_carrier()` +
+    `_interface_is_up()` (treats `operstate == "up"`, or
+    `operstate == "unknown" AND carrier == "1"`, as healthy). 5 new unit
+    tests for `_interface_is_up`'s branches; all prior `interface_down`
+    tests repointed at `_interface_is_up` (same coverage, correct mock
+    target). Re-verified against the VM: `interface_down` no longer appears
+    once the interface is actually up.
+  - **Confirmed separately**: `ifconfig.me` (the CLI's default `data test`
+    URL) is *also* subject to the same DNS-injection pattern documented
+    above for the eSIM SM-DP+ domains (`getent hosts ifconfig.me` →
+    `198.18.0.124`, the same RFC 2544 reserved range; DoH → the real
+    `34.160.111.145`). So `data test --interface wwp0s3u3i4` with default
+    settings will still fail on this network specifically, for the same
+    external reason as the eSIM download detour — not a code bug. Real
+    connectivity itself is proven working via the manual `--resolve` test
+    above.
 
 No single forced "next task" right now. Candidates from Upcoming Tasks
 below, roughly by how self-contained they are: SMS keepalive scheduling
@@ -580,6 +665,17 @@ Longer-term:
   the timer above) — see `scripts/sms_notify.config.example.json` for its
   config shape. Point `hook_command`/`webhook_url` at a local target only;
   it runs with `--reveal`, so it forwards real numbers/text.
+- The cellular data interface (`wwp0s3u3i4`) needs QMI raw-ip mode to route
+  real traffic reliably (see Current Task above for why). Deployed via
+  `scripts/80-euiccbridge-qmi-rawip.rules` (copy to
+  `/etc/udev/rules.d/`, then `udevadm control --reload-rules`) — applies
+  automatically on every future device add event. If `device status`/
+  `data diagnose` ever again shows "AT port opened but no AT responses were
+  received" right after a VM/USB disconnect-reconnect, check
+  `ls -l /dev/ttyUSB*` for regular files (`-rw-`) instead of char devices
+  (`crw-`) before assuming anything else is wrong — see Current Task above
+  for the fix (`mknod` using the major:minor from
+  `/sys/class/tty/ttyUSB<N>/dev`).
 
 ## Example Config
 

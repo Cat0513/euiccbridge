@@ -22,6 +22,32 @@ def _interface_operstate(interface: str) -> Optional[str]:
         return None
 
 
+def _interface_carrier(interface: str) -> Optional[str]:
+    try:
+        with open(f"/sys/class/net/{interface}/carrier", "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def _interface_is_up(interface: str) -> bool:
+    """True if the interface is actually usable.
+
+    Many point-to-point WWAN drivers (raw-ip QMI interfaces in particular)
+    never drive operstate to "up" even when fully connected -- they leave it
+    at the RFC 2863 default of "unknown" because they don't implement
+    netif_carrier tracking the way Ethernet drivers do. `carrier` is the
+    lower-level signal that's actually reliable for this interface class, so
+    treat "unknown" + carrier=1 as up too, not just a literal "up".
+    """
+    state = _interface_operstate(interface)
+    if state == "up":
+        return True
+    if state == "unknown":
+        return _interface_carrier(interface) == "1"
+    return False
+
+
 def diagnose_data_connection(config: Optional[Config] = None, apn: Optional[str] = None) -> dict:
     status = get_device_status(config)
     diagnosis = {
@@ -51,7 +77,7 @@ def diagnose_data_connection(config: Optional[Config] = None, apn: Optional[str]
     interfaces = status.get("interfaces") or []
     if not interfaces:
         diagnosis["findings"].append("no_interface_found")
-    elif not any(_interface_operstate(iface) == "up" for iface in interfaces):
+    elif not any(_interface_is_up(iface) for iface in interfaces):
         diagnosis["findings"].append("interface_down")
 
     diagnosis["ok"] = not diagnosis["findings"]

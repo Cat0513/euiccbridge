@@ -1,0 +1,16 @@
+# Force this specific modem's QMI WWAN interface into raw-IP mode every
+# time it's (re-)enumerated. Without this, the qmi_wwan driver defaults to
+# faking Ethernet framing (MAC + ARP) over what's actually a point-to-point
+# cellular IP link, which does not reliably work on this hardware and
+# manifests as "ping: Destination Host Unreachable" even to the assigned
+# gateway. raw_ip is a runtime-only sysfs setting that resets on every USB
+# re-enumeration (VM/USB disconnect-reconnect, reboot), so this needs to be
+# reapplied automatically rather than set once by hand.
+#
+# Scoped to this exact modem's USB VID:PID (2c7c:0125, DJI/Quectel
+# EC25/EG25-class) so a future second/different modem is unaffected.
+#
+# Install: copy to /etc/udev/rules.d/, then `udevadm control --reload-rules`.
+# Applies on the next device add event (replug, VM restart); does not
+# retroactively affect an already-up interface.
+SUBSYSTEM=="net", ACTION=="add", ENV{ID_NET_DRIVER}=="qmi_wwan", ENV{ID_VENDOR_ID}=="2c7c", ENV{ID_MODEL_ID}=="0125", ATTR{qmi/raw_ip}="Y"
