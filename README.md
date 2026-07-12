@@ -1,13 +1,20 @@
 # EuiccBridge
 
-EuiccBridge is an open, local-first controller for eUICC/eSIM profiles, SIM SMS,
-cellular modem status, and data diagnostics. It is intended to replace the most
-sensitive parts of a closed binary modem manager with auditable orchestration on
-top of existing open-source tools.
+A CLI (and MCP server) for managing eSIM profiles, SIM SMS, and cellular
+modem diagnostics on Linux — local-first, scriptable, and safe to point an
+AI agent at.
 
-The project deliberately avoids reimplementing communication protocols. It
-wraps and coordinates proven lower-level tools such as `lpac`, `libqmi/qmicli`,
-Linux networking tools, and AT commands.
+- **eSIM lifecycle**: list, download, enable, disable, delete, switch Profiles
+- **SMS**: send/receive over AT/PDU directly, no `ModemManager` dependency
+- **Diagnostics**: registration, APN/PDP, interface, and connectivity checks,
+  plus a `doctor` command for environment pre-flight checks
+- **Safety by default**: confirmations, redaction, allowlists, audit logging
+- **One core library, three fronts**: CLI today, MCP server for AI tooling,
+  Web API planned — all calling the same code, not shelling out to each other
+
+Built on top of proven lower-level tools (`lpac`, `libqmi/qmicli`, standard
+Linux networking and AT commands) rather than reimplementing GSMA RSP, QMI,
+or AT protocol stacks from scratch.
 
 ## Goals
 
