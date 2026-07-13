@@ -51,6 +51,21 @@ class FetchNewMessagesTests(unittest.TestCase):
         self.assertIn("/opt/euiccbridge/config.json", called_cmd)
 
     @patch("sms_notify.subprocess.run")
+    def test_fetch_passes_device(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout=json.dumps({"ok": True, "messages": []}), stderr="")
+        sms_notify.fetch_new_messages(None, since_id=0, device="5-3")
+        called_cmd = mock_run.call_args.args[0]
+        self.assertIn("--device", called_cmd)
+        self.assertIn("5-3", called_cmd)
+
+    @patch("sms_notify.subprocess.run")
+    def test_fetch_omits_device_flag_when_not_given(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout=json.dumps({"ok": True, "messages": []}), stderr="")
+        sms_notify.fetch_new_messages(None, since_id=0)
+        called_cmd = mock_run.call_args.args[0]
+        self.assertNotIn("--device", called_cmd)
+
+    @patch("sms_notify.subprocess.run")
     def test_fetch_raises_on_nonzero_exit(self, mock_run):
         mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="boom")
         with self.assertRaises(RuntimeError):
@@ -110,7 +125,14 @@ class RunTests(unittest.TestCase):
         self._write_notify_config()
         mock_fetch.return_value = []
         sms_notify.run(self.notify_config_path)
-        mock_fetch.assert_called_once_with(None, 7)
+        mock_fetch.assert_called_once_with(None, 7, device=None)
+
+    @patch("sms_notify.fetch_new_messages")
+    def test_run_passes_device_from_config(self, mock_fetch):
+        self._write_notify_config(device="5-3")
+        mock_fetch.return_value = []
+        sms_notify.run(self.notify_config_path)
+        mock_fetch.assert_called_once_with(None, 0, device="5-3")
 
 
 class DispatchTests(unittest.TestCase):

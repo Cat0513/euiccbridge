@@ -5,5 +5,12 @@ After=network.target
 [Service]
 Type=oneshot
 WorkingDirectory=/home/debian/euiccbridge-src
-ExecStart=/usr/bin/python3 -m euiccbridge --device %i sms sync --json
+# Uses a per-device config with at_port/qmi_device pinned (see docs/TROUBLESHOOTING.md
+# on why: with sms-notify@%i also running on its own timer, both re-probing AT/QMI
+# on every invocation created a real collision -- two processes hitting the same
+# serial port at once, which can wedge in an uninterruptible (D-state) kernel wait,
+# not just fail cleanly. Pinning removes the repeated probe entirely. Regenerate
+# /opt/euiccbridge/hooks/config-%i.json (at_port/qmi_device/interface/device_label
+# from `euiccbridge device list`) if the device is ever unplugged and replugged.
+ExecStart=/usr/bin/python3 -m euiccbridge --config /opt/euiccbridge/hooks/config-%i.json sms sync --json
 User=root

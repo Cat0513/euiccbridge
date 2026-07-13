@@ -1,0 +1,9 @@
+{
+  "smtp_host": "smtp.gmail.com",
+  "smtp_port": 587,
+  "smtp_user": "you@gmail.com",
+  "smtp_password": "your-app-specific-password",
+  "use_tls": true,
+  "from_addr": "you@gmail.com",
+  "to_addr": "you@example.com"
+}

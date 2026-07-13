@@ -19,6 +19,11 @@ vohive-vm-transfer.tar.gz
 # Claude Code session state (not project content)
 .claude/
 
+# Real config files with secrets -- only *.config.example.json templates
+# and *.example.json are meant to be committed.
+euiccbridge.config.json
+scripts/*.config.json
+
 # Python
 __pycache__/
 *.pyc

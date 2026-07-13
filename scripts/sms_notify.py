@@ -18,6 +18,11 @@ Usage:
 notify.config.json fields:
     cursor_path         (required) where to persist "last dispatched id"
     euiccbridge_config  (optional) --config path to pass to `euiccbridge`
+    device              (optional) --device label to pass to `euiccbridge`;
+                         required if more than one physical device is
+                         attached (run one sms_notify.py instance, with its
+                         own cursor_path, per device you want notifications
+                         for -- same pattern as euiccbridge-sms-sync@.timer)
     webhook_url         (optional) POST each new message here as JSON
     hook_command        (optional) shell command; each new message's JSON is
                          piped to its stdin
@@ -58,10 +63,12 @@ def _write_cursor(cursor_path: str, value: int) -> None:
     p.write_text(str(value))
 
 
-def fetch_new_messages(euiccbridge_config: Optional[str], since_id: int) -> List[dict]:
+def fetch_new_messages(euiccbridge_config: Optional[str], since_id: int, device: Optional[str] = None) -> List[dict]:
     cmd = [sys.executable, "-m", "euiccbridge"]
     if euiccbridge_config:
         cmd += ["--config", euiccbridge_config]
+    if device:
+        cmd += ["--device", device]
     cmd += ["sms", "list", "--no-sync", "--reveal", "--since-id", str(since_id), "--json"]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if result.returncode != 0:
@@ -98,7 +105,7 @@ def run(notify_config_path: str) -> dict:
     cursor_path = config["cursor_path"]
     cursor = _read_cursor(cursor_path)
 
-    messages = fetch_new_messages(config.get("euiccbridge_config"), cursor)
+    messages = fetch_new_messages(config.get("euiccbridge_config"), cursor, device=config.get("device"))
     dispatched = 0
     for message in messages:
         try:

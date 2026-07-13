@@ -39,6 +39,32 @@ class CmglParsingTests(unittest.TestCase):
     def test_parse_empty_response(self):
         self.assertEqual(_parse_cmgl_pdu_response("OK\r\n"), [])
 
+    def test_parse_tolerates_blank_line_between_header_and_pdu(self):
+        # Real captured modem response: some real-world CMGL replies (confirmed
+        # on real hardware, not hypothetical) insert a blank line between the
+        # +CMGL: header and the PDU hex data -- assuming a fixed one-line
+        # offset silently dropped these messages with no error at all.
+        pdu1 = _fake_deliver_pdu("+8613266010674", "1")
+        pdu2 = _fake_deliver_pdu("+8613266010674", "123")
+        text = (
+            f"AT+CMGL=4\n\n\n+CMGL: 0,1,,21\n\n{pdu1}\n\n"
+            f"+CMGL: 1,1,,26\n\n{pdu2}\n\n\n\nOK\n\n"
+        )
+        entries = _parse_cmgl_pdu_response(text)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]["index"], 0)
+        self.assertEqual(entries[0]["pdu"], pdu1)
+        self.assertEqual(entries[1]["index"], 1)
+        self.assertEqual(entries[1]["pdu"], pdu2)
+
+    def test_parse_still_works_with_no_blank_line(self):
+        # the original, no-blank-line shape must keep working too
+        pdu = _fake_deliver_pdu("10086", "hi")
+        text = f"+CMGL: 2,0,,{len(pdu) // 2}\n{pdu}\nOK\n"
+        entries = _parse_cmgl_pdu_response(text)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["pdu"], pdu)
+
 
 class SmsSyncTests(unittest.TestCase):
     def setUp(self):

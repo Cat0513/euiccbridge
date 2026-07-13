@@ -1,0 +1,9 @@
+[Unit]
+Description=EuiccBridge SMS notify for device %i (dispatch new messages to configured hooks)
+After=network.target euiccbridge-sms-sync@%i.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/debian/euiccbridge-src
+ExecStart=/usr/bin/python3 /home/debian/euiccbridge-src/scripts/sms_notify.py /opt/euiccbridge/hooks/notify-%i.config.json
+User=root

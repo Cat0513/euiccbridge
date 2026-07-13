@@ -294,7 +294,20 @@ knowing about if you're bringing up your own hardware — see
   policy/orchestration, reading the stable CLI JSON contract, not a
   capability) — see `scripts/sms_notify.config.example.json` for its config
   shape. It runs with `--reveal`, so point `hook_command`/`webhook_url` at a
-  target you trust with real numbers/text.
+  target you trust with real numbers/text. Set `device` in its config if
+  more than one physical device is attached (same label as `--device`) --
+  run one `sms_notify.py` instance, each with its own `cursor_path` and
+  `device`, per device you want notifications for.
+- `scripts/sms_email_notify.py` is a ready-made `hook_command` target that
+  emails each new message via SMTP (see
+  `scripts/sms_email_notify.config.example.json` -- use an app-specific
+  SMTP password, not your real account password, and keep that config file
+  root-readable only). Wire it in from `sms_notify.config.json`:
+  `"hook_command": "python3 scripts/sms_email_notify.py /path/to/email_notify.config.json"`.
+  Run `sms_notify.py` on its own schedule, separate from
+  `euiccbridge-sms-sync[@.]timer` (which only pulls messages off the modem,
+  it doesn't dispatch notifications) -- there's no packaged systemd unit
+  for it yet, add one following the `euiccbridge-sms-sync.timer` pattern.
 - The cellular data interface commonly needs QMI raw-ip mode to route real
   traffic reliably — see `scripts/80-euiccbridge-qmi-rawip.rules` and
   `docs/TROUBLESHOOTING.md`.

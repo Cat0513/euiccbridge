@@ -33,7 +33,17 @@ def _enter_pdu_mode(at_port: str) -> None:
 
 
 def _parse_cmgl_pdu_response(text: str) -> List[Dict]:
-    """Return a list of {index, status, pdu} for each message in a PDU-mode CMGL reply."""
+    """Return a list of {index, status, pdu} for each message in a PDU-mode CMGL reply.
+
+    The PDU hex data isn't always on the line immediately after the +CMGL:
+    header -- some real modem responses (confirmed on real hardware, not
+    just a hypothetical) insert a blank line between them, apparently
+    depending on message timing/buffering, not consistently. Assuming a
+    fixed one-line offset silently dropped real, successfully-registered
+    messages: the header matched fine, but `lines[i+1]` landed on the blank
+    line instead of the PDU, so `pdu_line` was empty and the whole entry
+    got skipped without any error. Skip blank lines instead of assuming a
+    fixed offset."""
     lines = text.splitlines()
     entries = []
     i = 0
@@ -41,10 +51,13 @@ def _parse_cmgl_pdu_response(text: str) -> List[Dict]:
         match = _CMGL_HEADER_RE.search(lines[i])
         if match:
             index, status_code, _length = match.groups()
-            pdu_line = lines[i + 1].strip() if i + 1 < len(lines) else ""
+            j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            pdu_line = lines[j].strip() if j < len(lines) else ""
             if pdu_line:
                 entries.append({"index": int(index), "status_code": status_code, "pdu": pdu_line})
-            i += 2
+            i = j + 1
             continue
         i += 1
     return entries

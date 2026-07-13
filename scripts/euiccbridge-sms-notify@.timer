@@ -1,0 +1,10 @@
+[Unit]
+Description=Run euiccbridge-sms-notify@%i.service every 30s
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
