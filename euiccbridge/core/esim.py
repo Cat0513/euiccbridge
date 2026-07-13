@@ -7,9 +7,17 @@ from typing import Any, Callable, Optional, Sequence
 
 from .config import Config
 from .device import find_responsive_at_port
+from .device_lock import device_lock, lock_key_for_config
 from .qmi import discover_working_qmi_device
 from .runner import CommandResult, run_command
 from .security import SafetyError, audit_event, mask_identifier, require_confirm
+
+# lpac operations (profile download especially) can legitimately run for
+# a while; the lock-wait timeout needs to be at least as generous as the
+# subprocess timeout below it, otherwise a concurrent caller gives up
+# waiting on a lock that was about to be released by a normal, successful
+# operation.
+_LPAC_LOCK_TIMEOUT = 185.0
 
 
 DEFAULT_LPAC_COMMANDS = {
@@ -43,7 +51,8 @@ def _lpac_env(config: Config) -> dict:
 
 
 def _run_lpac(config: Config, args: Sequence[str], *, input_text: Optional[str] = None) -> CommandResult:
-    return run_command([config.lpac_path, *args], input_text=input_text, timeout=180, env=_lpac_env(config))
+    with device_lock(lock_key_for_config(config), timeout=_LPAC_LOCK_TIMEOUT):
+        return run_command([config.lpac_path, *args], input_text=input_text, timeout=180, env=_lpac_env(config))
 
 
 def _run_lpac_streaming(
@@ -61,44 +70,45 @@ def _run_lpac_streaming(
     profile download. stderr is merged into stdout to avoid a two-pipe
     deadlock; lpac's actual errors show up as JSON lines on stdout anyway."""
     full_args = [config.lpac_path, *args]
-    try:
-        proc = subprocess.Popen(
-            full_args,
-            stdin=subprocess.PIPE if input_text is not None else None,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            env=_lpac_env(config),
+    with device_lock(lock_key_for_config(config), timeout=_LPAC_LOCK_TIMEOUT):
+        try:
+            proc = subprocess.Popen(
+                full_args,
+                stdin=subprocess.PIPE if input_text is not None else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env=_lpac_env(config),
+            )
+        except FileNotFoundError as exc:
+            return CommandResult(args=full_args, returncode=127, stdout="", stderr=str(exc))
+
+        if input_text is not None:
+            proc.stdin.write(input_text)
+            proc.stdin.close()
+
+        lines = []
+        for line in proc.stdout:
+            line = line.rstrip("\n")
+            lines.append(line)
+            if on_line:
+                on_line(line)
+
+        try:
+            proc.wait(timeout=timeout)
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            timed_out = True
+
+        return CommandResult(
+            args=full_args,
+            returncode=proc.returncode if not timed_out else 124,
+            stdout="\n".join(lines) + ("\n" if lines else ""),
+            stderr="",
+            timed_out=timed_out,
         )
-    except FileNotFoundError as exc:
-        return CommandResult(args=full_args, returncode=127, stdout="", stderr=str(exc))
-
-    if input_text is not None:
-        proc.stdin.write(input_text)
-        proc.stdin.close()
-
-    lines = []
-    for line in proc.stdout:
-        line = line.rstrip("\n")
-        lines.append(line)
-        if on_line:
-            on_line(line)
-
-    try:
-        proc.wait(timeout=timeout)
-        timed_out = False
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-        timed_out = True
-
-    return CommandResult(
-        args=full_args,
-        returncode=proc.returncode if not timed_out else 124,
-        stdout="\n".join(lines) + ("\n" if lines else ""),
-        stderr="",
-        timed_out=timed_out,
-    )
 
 
 def _lpac(config: Config, args: Sequence[str], *, input_text: Optional[str] = None) -> dict:

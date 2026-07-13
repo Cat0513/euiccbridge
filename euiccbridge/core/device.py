@@ -9,6 +9,7 @@ import time
 from typing import Dict, List, Optional, Sequence
 
 from .config import Config
+from .device_lock import device_lock, lock_key_for_config
 from .device_paths import discover_at_ports, discover_cellular_interfaces, discover_qmi_devices
 from .device_topology import discover_devices
 from .qmi import find_working_qmi_device_among, get_qmi_status
@@ -152,8 +153,14 @@ def resolve_device_config(config: Config, device: Optional[str] = None) -> Confi
         labels = [d["label"] for d in devices]
         raise SafetyError(f"{len(devices)} devices found ({labels}) but none selected -- pass --device <label>")
 
-    at_port = config.at_port or find_responsive_port_among(chosen["at_ports"])
-    qmi_device = config.qmi_device or find_working_qmi_device_among(chosen["qmi_devices"])
+    # the probing below sends real AT/QMI commands to find which of this
+    # device's several candidate ports actually answers -- exactly the
+    # operation that collided with a concurrent sms-sync/notify run on real
+    # hardware before at_port/qmi_device pinning removed the *repeated*
+    # case; still needs protection for the first-resolution / unpinned case.
+    with device_lock(chosen["label"]):
+        at_port = config.at_port or find_responsive_port_among(chosen["at_ports"])
+        qmi_device = config.qmi_device or find_working_qmi_device_among(chosen["qmi_devices"])
     interface = config.interface or (chosen["interfaces"][0] if chosen["interfaces"] else None)
     return dataclasses.replace(
         config,
@@ -246,69 +253,70 @@ def parse_pdp_address(text: str) -> Optional[str]:
 
 def get_device_status(config: Optional[Config] = None, *, redact: bool = True) -> dict:
     config = config or Config()
-    at_port = find_responsive_at_port(config)
-    # once a device is resolved/pinned, scope these to that device instead of
-    # every QMI device/interface on the system -- otherwise a status response
-    # for one selected device could list another physical device's QMI/net
-    # nodes here even though every other field correctly reflects only the
-    # selected one.
-    qmi_devices = [config.qmi_device] if config.qmi_device else discover_qmi_devices()
-    interfaces = [config.interface] if config.interface else discover_cellular_interfaces()
-    status = {
-        "ok": True,
-        "at_port": at_port,
-        "qmi_devices": qmi_devices,
-        "interfaces": interfaces,
-        "sim": {},
-        "radio": {},
-        "data": {},
-        "qmi": {},
-        "raw_available": bool(at_port),
-    }
-    if not at_port:
-        status["ok"] = False
-        status["error"] = "no AT port found"
-        return status
-
-    outputs: Dict[str, str] = {}
-    for command in ["AT+QCCID", "AT+CIMI", "AT+CNUM", "AT+CSQ", "AT+CEREG?", "AT+CREG?", "AT+CGREG?", "AT+COPS?", "AT+QNWINFO", "AT+CGDCONT?", "AT+CGACT?", "AT+CGPADDR"]:
-        try:
-            outputs[command] = run_at(at_port, command)
-        except OSError as exc:
+    with device_lock(lock_key_for_config(config)):
+        at_port = find_responsive_at_port(config)
+        # once a device is resolved/pinned, scope these to that device instead of
+        # every QMI device/interface on the system -- otherwise a status response
+        # for one selected device could list another physical device's QMI/net
+        # nodes here even though every other field correctly reflects only the
+        # selected one.
+        qmi_devices = [config.qmi_device] if config.qmi_device else discover_qmi_devices()
+        interfaces = [config.interface] if config.interface else discover_cellular_interfaces()
+        status = {
+            "ok": True,
+            "at_port": at_port,
+            "qmi_devices": qmi_devices,
+            "interfaces": interfaces,
+            "sim": {},
+            "radio": {},
+            "data": {},
+            "qmi": {},
+            "raw_available": bool(at_port),
+        }
+        if not at_port:
             status["ok"] = False
-            status["error"] = f"failed to open {at_port}: {exc}"
+            status["error"] = "no AT port found"
             return status
 
-    combined_output = "\n".join(outputs.values())
-    if "Permission denied" in combined_output:
-        status["ok"] = False
-        status["error"] = f"permission denied opening {at_port}; run as root or add the user to the modem device group"
-        return status
+        outputs: Dict[str, str] = {}
+        for command in ["AT+QCCID", "AT+CIMI", "AT+CNUM", "AT+CSQ", "AT+CEREG?", "AT+CREG?", "AT+CGREG?", "AT+COPS?", "AT+QNWINFO", "AT+CGDCONT?", "AT+CGACT?", "AT+CGPADDR"]:
+            try:
+                outputs[command] = run_at(at_port, command)
+            except OSError as exc:
+                status["ok"] = False
+                status["error"] = f"failed to open {at_port}: {exc}"
+                return status
 
-    if not any(output.strip() for output in outputs.values()):
-        status["ok"] = False
-        status["error"] = "AT port opened but no AT responses were received"
-        return status
+        combined_output = "\n".join(outputs.values())
+        if "Permission denied" in combined_output:
+            status["ok"] = False
+            status["error"] = f"permission denied opening {at_port}; run as root or add the user to the modem device group"
+            return status
 
-    iccid = parse_iccid(outputs["AT+QCCID"])
-    imsi = parse_imsi(outputs["AT+CIMI"])
-    number = parse_subscriber_number(outputs["AT+CNUM"])
-    status["sim"] = {
-        "iccid": mask_identifier(iccid) if redact else iccid,
-        "imsi": mask_identifier(imsi) if redact else imsi,
-        "number": mask_identifier(number) if redact else number,
-    }
-    status["radio"] = {
-        "signal": parse_csq(outputs["AT+CSQ"]),
-        "eps_registration": parse_registration(outputs["AT+CEREG?"], "CEREG"),
-        "cs_registration": parse_registration(outputs["AT+CREG?"], "CREG"),
-        "gprs_registration": parse_registration(outputs["AT+CGREG?"], "CGREG"),
-        "network": parse_qnwinfo(outputs["AT+QNWINFO"]),
-    }
-    status["data"] = {
-        "apn": parse_apn(outputs["AT+CGDCONT?"]),
-        "pdp_active": parse_pdp_active(outputs["AT+CGACT?"]),
-        "pdp_address": parse_pdp_address(outputs["AT+CGPADDR"]),
-    }
-    status["qmi"] = get_qmi_status(config, redact=redact)
-    return status
+        if not any(output.strip() for output in outputs.values()):
+            status["ok"] = False
+            status["error"] = "AT port opened but no AT responses were received"
+            return status
+
+        iccid = parse_iccid(outputs["AT+QCCID"])
+        imsi = parse_imsi(outputs["AT+CIMI"])
+        number = parse_subscriber_number(outputs["AT+CNUM"])
+        status["sim"] = {
+            "iccid": mask_identifier(iccid) if redact else iccid,
+            "imsi": mask_identifier(imsi) if redact else imsi,
+            "number": mask_identifier(number) if redact else number,
+        }
+        status["radio"] = {
+            "signal": parse_csq(outputs["AT+CSQ"]),
+            "eps_registration": parse_registration(outputs["AT+CEREG?"], "CEREG"),
+            "cs_registration": parse_registration(outputs["AT+CREG?"], "CREG"),
+            "gprs_registration": parse_registration(outputs["AT+CGREG?"], "CGREG"),
+            "network": parse_qnwinfo(outputs["AT+QNWINFO"]),
+        }
+        status["data"] = {
+            "apn": parse_apn(outputs["AT+CGDCONT?"]),
+            "pdp_active": parse_pdp_active(outputs["AT+CGACT?"]),
+            "pdp_address": parse_pdp_address(outputs["AT+CGPADDR"]),
+        }
+        status["qmi"] = get_qmi_status(config, redact=redact)
+        return status

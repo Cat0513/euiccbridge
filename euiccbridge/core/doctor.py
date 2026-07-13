@@ -6,6 +6,7 @@ from typing import Optional
 
 from .config import Config
 from .device import find_responsive_at_port, resolve_device_config
+from .device_lock import device_lock, lock_key_for_config
 from .device_paths import discover_at_ports, discover_cellular_interfaces, discover_qmi_devices
 from .device_topology import discover_devices
 from .qmi import discover_working_qmi_device
@@ -21,7 +22,8 @@ def _check_at_port(config: Config) -> dict:
     ports = discover_at_ports()
     if not ports:
         return _check("at_port", "fail", "no AT-capable serial ports found", "check USB passthrough / device connection")
-    at_port = find_responsive_at_port(config)
+    with device_lock(lock_key_for_config(config)):
+        at_port = find_responsive_at_port(config)
     if not at_port:
         return _check(
             "at_port", "fail", f"found ports {ports} but none responded to AT", "check permissions, or pin at_port in config"
@@ -38,7 +40,8 @@ def _check_qmi(config: Config) -> dict:
     devices = discover_qmi_devices()
     if not devices:
         return _check("qmi_device", "fail", "no /dev/cdc-wdm* devices found", "check USB passthrough / QMI kernel driver")
-    working = config.qmi_device or discover_working_qmi_device(config)
+    with device_lock(lock_key_for_config(config)):
+        working = config.qmi_device or discover_working_qmi_device(config)
     if not working:
         return _check(
             "qmi_device", "fail", f"found {devices} but none responded via qmicli",

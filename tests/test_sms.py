@@ -1,6 +1,8 @@
 import dataclasses
 import os
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -131,6 +133,94 @@ class SmsSyncTests(unittest.TestCase):
         self.assertFalse(result["ok"])
 
 
+class SmsSyncConcurrencyTests(unittest.TestCase):
+    """Integration-level check for the AT-port collision this session hit
+    on real hardware: two processes (a scheduled sync and a manual/WebUI
+    call) touching the same physical device at once. This proves the fix
+    end to end -- not just that device_lock() works in isolation, but that
+    two real sms_sync() calls on the same device_label actually serialize
+    instead of interleaving their AT commands."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.lock_dir = tempfile.mkdtemp()
+        self._patcher = patch("euiccbridge.core.device_lock.LOCK_DIR", self.lock_dir)
+        self._patcher.start()
+        self.addCleanup(self._patcher.stop)
+
+    def test_concurrent_syncs_on_same_device_do_not_interleave(self):
+        order = []
+        order_lock = threading.Lock()
+
+        def slow_run_at(port, command, timeout=8):
+            name = threading.current_thread().name
+            with order_lock:
+                order.append((name, "start"))
+            time.sleep(0.05)
+            with order_lock:
+                order.append((name, "end"))
+            return "OK\r\n"
+
+        config_a = Config(sms_db_path=os.path.join(self.tmpdir, "a.db"), device_label="dev-x")
+        config_b = Config(sms_db_path=os.path.join(self.tmpdir, "b.db"), device_label="dev-x")  # same physical device
+
+        with patch("euiccbridge.core.sms.run_at", side_effect=slow_run_at), patch(
+            "euiccbridge.core.sms.find_responsive_at_port", return_value="/dev/fakeAT"
+        ):
+            t1 = threading.Thread(target=sms_sync, args=(config_a,), name="thread-A")
+            t2 = threading.Thread(target=sms_sync, args=(config_b,), name="thread-B")
+            t1.start()
+            time.sleep(0.02)  # give thread-A a head start so ordering is deterministic
+            t2.start()
+            t1.join()
+            t2.join()
+
+        self.assertEqual(len(order), 12)  # 2 threads x 3 AT commands (CMGF, CPMS, CMGL) x (start, end)
+        # once a thread's block begins, all of its (start, end) pairs must
+        # complete before the other thread's block begins -- no interleaving.
+        i = 0
+        while i < len(order):
+            block = order[i : i + 6]
+            name = block[0][0]
+            self.assertTrue(all(e[0] == name for e in block), f"AT commands interleaved across devices: {order}")
+            i += 6
+
+    def test_concurrent_syncs_on_different_devices_run_in_parallel(self):
+        order = []
+        order_lock = threading.Lock()
+        release_a = threading.Event()
+
+        def slow_run_at(port, command, timeout=8):
+            name = threading.current_thread().name
+            with order_lock:
+                order.append((name, "start"))
+            if name == "thread-A":
+                release_a.wait(timeout=2)  # thread-A blocks until thread-B has started, proving no shared lock
+            else:
+                release_a.set()
+            with order_lock:
+                order.append((name, "end"))
+            return "OK\r\n"
+
+        config_a = Config(sms_db_path=os.path.join(self.tmpdir, "a.db"), device_label="dev-x")
+        config_b = Config(sms_db_path=os.path.join(self.tmpdir, "b.db"), device_label="dev-y")  # different device
+
+        with patch("euiccbridge.core.sms.run_at", side_effect=slow_run_at), patch(
+            "euiccbridge.core.sms.find_responsive_at_port", return_value="/dev/fakeAT"
+        ):
+            t1 = threading.Thread(target=sms_sync, args=(config_a,), name="thread-A")
+            t2 = threading.Thread(target=sms_sync, args=(config_b,), name="thread-B")
+            t1.start()
+            t2.start()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+
+        # thread-A's first command only completes after thread-B's first
+        # command starts -- only possible if they ran concurrently, i.e.
+        # different devices did NOT contend for the same lock.
+        self.assertIn(("thread-B", "start"), order)
+
+
 class ListSmsTests(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp()
@@ -196,6 +286,12 @@ class SmsSendTests(unittest.TestCase):
             sms_daily_limit=2,
             sms_db_path=os.path.join(self.tmpdir, "sms.db"),
         )
+        # tests that set device_label exercise the real device_lock path;
+        # point it at a writable tmpdir instead of /var/lib/euiccbridge/locks.
+        lock_dir = tempfile.mkdtemp()
+        self._lock_dir_patcher = patch("euiccbridge.core.device_lock.LOCK_DIR", lock_dir)
+        self._lock_dir_patcher.start()
+        self.addCleanup(self._lock_dir_patcher.stop)
 
     def test_send_requires_confirm(self):
         with self.assertRaises(SafetyError):

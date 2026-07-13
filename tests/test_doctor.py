@@ -1,10 +1,25 @@
 import stat
+import tempfile
 import unittest
 from unittest.mock import patch
 
 from euiccbridge.core.config import Config
 from euiccbridge.core.doctor import run_doctor
 from euiccbridge.core.runner import CommandResult
+
+# doctor's hardware-touching checks take a per-device lock; point it at a
+# writable tmpdir instead of /var/lib/euiccbridge/locks (root-owned in
+# production) for the whole module.
+_lock_dir = tempfile.mkdtemp()
+_lock_dir_patcher = patch("euiccbridge.core.device_lock.LOCK_DIR", _lock_dir)
+
+
+def setUpModule():
+    _lock_dir_patcher.start()
+
+
+def tearDownModule():
+    _lock_dir_patcher.stop()
 
 
 def _by_check(result: dict, name: str) -> dict:

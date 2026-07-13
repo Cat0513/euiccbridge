@@ -8,6 +8,7 @@ from typing import Dict, List, Optional
 from . import sms_store
 from .config import Config
 from .device import find_responsive_at_port, open_at_serial, read_serial_until, run_at
+from .device_lock import device_lock, lock_key_for_config
 from .gsm_pdu import DecodedPdu, build_submit_pdus, decode_deliver_pdu
 from .security import SafetyError, audit_event, ensure_allowlisted_number, mask_identifier, require_confirm
 
@@ -114,38 +115,39 @@ def sms_sync(config: Optional[Config] = None) -> dict:
     """Pull messages off the modem, persist them to the local store, and
     clear modem storage so it never fills up. Safe to call repeatedly."""
     config = config or Config()
-    at_port = find_responsive_at_port(config)
-    if not at_port:
-        return {"ok": False, "error": "no AT port found"}
-    try:
-        _enter_pdu_mode(at_port)
-        _select_storage(at_port, config)
-        raw = run_at(at_port, "AT+CMGL=4", timeout=15)
-    except OSError as exc:
-        return {"ok": False, "error": f"failed to open {at_port}: {exc}"}
-    if "Permission denied" in raw:
-        return {"ok": False, "error": f"permission denied opening {at_port}; run as root or add the user to the modem device group"}
+    with device_lock(lock_key_for_config(config)):
+        at_port = find_responsive_at_port(config)
+        if not at_port:
+            return {"ok": False, "error": "no AT port found"}
+        try:
+            _enter_pdu_mode(at_port)
+            _select_storage(at_port, config)
+            raw = run_at(at_port, "AT+CMGL=4", timeout=15)
+        except OSError as exc:
+            return {"ok": False, "error": f"failed to open {at_port}: {exc}"}
+        if "Permission denied" in raw:
+            return {"ok": False, "error": f"permission denied opening {at_port}; run as root or add the user to the modem device group"}
 
-    entries = _parse_cmgl_pdu_response(raw)
-    ready = _group_and_decode(entries)
+        entries = _parse_cmgl_pdu_response(raw)
+        ready = _group_and_decode(entries)
 
-    ingested = 0
-    for item in ready:
-        decoded: DecodedPdu = item["decoded"]
-        sms_store.insert_incoming(
-            config.sms_db_path,
-            decoded.number,
-            decoded.text,
-            item["status"],
-            decoded.timestamp,
-            part_count=item["part_count"],
-            device_label=config.device_label,
-        )
-        for index in item["indexes"]:
-            run_at(at_port, f"AT+CMGD={index}", timeout=5)
-        ingested += 1
+        ingested = 0
+        for item in ready:
+            decoded: DecodedPdu = item["decoded"]
+            sms_store.insert_incoming(
+                config.sms_db_path,
+                decoded.number,
+                decoded.text,
+                item["status"],
+                decoded.timestamp,
+                part_count=item["part_count"],
+                device_label=config.device_label,
+            )
+            for index in item["indexes"]:
+                run_at(at_port, f"AT+CMGD={index}", timeout=5)
+            ingested += 1
 
-    return {"ok": True, "ingested": ingested, "pending_on_modem": len(entries) - sum(len(i["indexes"]) for i in ready)}
+        return {"ok": True, "ingested": ingested, "pending_on_modem": len(entries) - sum(len(i["indexes"]) for i in ready)}
 
 
 def list_sms(
@@ -213,25 +215,26 @@ def send_sms(number: str, text: str, config: Optional[Config] = None, *, confirm
     if sent_today >= config.sms_daily_limit:
         raise SafetyError(f"SMS daily limit reached ({sent_today}/{config.sms_daily_limit})")
 
-    at_port = find_responsive_at_port(config)
-    if not at_port:
-        raise SafetyError("no AT port found; cannot send SMS")
-
     masked_number = mask_identifier(number)
     pdus = build_submit_pdus(number, text)
-    try:
-        _enter_pdu_mode(at_port)
-        _select_storage(at_port, config)
-        for pdu_hex, tpdu_len in pdus:
-            raw = _send_pdu_at(at_port, pdu_hex, tpdu_len)
-            if not (re.search(r"\+CMGS:\s*\d+", raw) and "ERROR" not in raw):
-                audit_event("sms.send", "failed", {"number": masked_number}, config.audit_path)
-                sms_store.insert_outgoing(config.sms_db_path, number, text, "failed", part_count=len(pdus), device_label=config.device_label)
-                return {"ok": False, "number": masked_number, "error": "modem did not confirm delivery"}
-    except OSError as exc:
-        audit_event("sms.send", "port_error", {"number": masked_number}, config.audit_path)
-        return {"ok": False, "error": f"failed to open {at_port}: {exc}"}
+    with device_lock(lock_key_for_config(config)):
+        at_port = find_responsive_at_port(config)
+        if not at_port:
+            raise SafetyError("no AT port found; cannot send SMS")
 
-    audit_event("sms.send", "sent", {"number": masked_number}, config.audit_path)
-    sms_store.insert_outgoing(config.sms_db_path, number, text, "sent", part_count=len(pdus), device_label=config.device_label)
-    return {"ok": True, "number": masked_number, "parts": len(pdus)}
+        try:
+            _enter_pdu_mode(at_port)
+            _select_storage(at_port, config)
+            for pdu_hex, tpdu_len in pdus:
+                raw = _send_pdu_at(at_port, pdu_hex, tpdu_len)
+                if not (re.search(r"\+CMGS:\s*\d+", raw) and "ERROR" not in raw):
+                    audit_event("sms.send", "failed", {"number": masked_number}, config.audit_path)
+                    sms_store.insert_outgoing(config.sms_db_path, number, text, "failed", part_count=len(pdus), device_label=config.device_label)
+                    return {"ok": False, "number": masked_number, "error": "modem did not confirm delivery"}
+        except OSError as exc:
+            audit_event("sms.send", "port_error", {"number": masked_number}, config.audit_path)
+            return {"ok": False, "error": f"failed to open {at_port}: {exc}"}
+
+        audit_event("sms.send", "sent", {"number": masked_number}, config.audit_path)
+        sms_store.insert_outgoing(config.sms_db_path, number, text, "sent", part_count=len(pdus), device_label=config.device_label)
+        return {"ok": True, "number": masked_number, "parts": len(pdus)}

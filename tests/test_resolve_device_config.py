@@ -1,3 +1,4 @@
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -10,6 +11,15 @@ _DEVICE_B = {"label": "5-2", "serial": None, "usb_path": "5-2", "at_ports": ["/d
 
 
 class ResolveDeviceConfigTests(unittest.TestCase):
+    def setUp(self):
+        # resolve_device_config takes a per-device lock around its hardware
+        # probing step; point it at a writable tmpdir instead of the real
+        # /var/lib/euiccbridge/locks (root-owned in production).
+        self._lock_dir = tempfile.mkdtemp()
+        self._lock_dir_patcher = patch("euiccbridge.core.device_lock.LOCK_DIR", self._lock_dir)
+        self._lock_dir_patcher.start()
+        self.addCleanup(self._lock_dir_patcher.stop)
+
     def test_already_pinned_config_short_circuits(self):
         config = Config(at_port="/dev/ttyUSB2", qmi_device="/dev/cdc-wdm0")
         with patch("euiccbridge.core.device.discover_devices") as mock_discover:
