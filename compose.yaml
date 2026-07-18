@@ -1,0 +1,56 @@
+# Deployment target: OpenWrt (x86) or any Linux host with Docker, alongside
+# whatever else already runs there (e.g. OpenWrt's own netifd/ModemManager
+# handling the actual cellular data connection -- this container never
+# touches that, see Dockerfile). Build + run from the repo root:
+#   docker compose build
+#   docker compose up -d
+#   docker compose exec euiccbridge python3 -m euiccbridge --config /opt/euiccbridge/config.json device list --json
+#
+# Multi-device: one container handles all physical devices attached to this
+# host (reuses core.device_topology's discovery/locking instead of splitting
+# into one container per device -- see project notes on why: a future
+# WebAPI/MCP server benefits from a single process that can see every
+# attached device, the same way the CLI already does). List every device's
+# character devices below, then set EUICCBRIDGE_DEVICES (see environment:)
+# to the space-separated labels from `device list` so the entrypoint runs
+# one `sms sync` loop per device instead of guessing.
+#
+# Below reflects a validated two-device deployment (labels "1-1" and
+# "2-1.2.3"); adjust device nodes/labels/notify configs to match your own
+# `device list` output.
+services:
+  euiccbridge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: euiccbridge:latest
+    container_name: euiccbridge
+    restart: unless-stopped
+    devices:
+      - /dev/ttyUSB0:/dev/ttyUSB0
+      - /dev/ttyUSB1:/dev/ttyUSB1
+      - /dev/ttyUSB2:/dev/ttyUSB2
+      - /dev/ttyUSB3:/dev/ttyUSB3
+      - /dev/ttyUSB4:/dev/ttyUSB4
+      - /dev/ttyUSB5:/dev/ttyUSB5
+      - /dev/ttyUSB6:/dev/ttyUSB6
+      - /dev/ttyUSB7:/dev/ttyUSB7
+      - /dev/cdc-wdm0:/dev/cdc-wdm0
+      - /dev/cdc-wdm1:/dev/cdc-wdm1
+    volumes:
+      - ./deploy/config.json:/opt/euiccbridge/config.json:ro
+      - ./deploy/data:/var/lib/euiccbridge
+      # One notify config per device that should email on new SMS -- each
+      # with its own cursor_path/device (see deploy/notify.config.example.json).
+      - ./deploy/notify.config.json:/opt/euiccbridge/notify.config.json:ro
+      - ./deploy/notify-1-1.config.json:/opt/euiccbridge/notify-1-1.config.json:ro
+      - ./deploy/email_notify.config.json:/opt/euiccbridge/email_notify.config.json:ro
+    environment:
+      - TZ=Asia/Shanghai
+      - EUICCBRIDGE_CONFIG=/opt/euiccbridge/config.json
+      - EUICCBRIDGE_SYNC_INTERVAL=30
+      # Space-separated device labels from `device list`.
+      - EUICCBRIDGE_DEVICES=1-1 2-1.2.3
+      # Space-separated notify-config paths, one per device (see volumes: above).
+      - EUICCBRIDGE_NOTIFY_CONFIG=/opt/euiccbridge/notify.config.json /opt/euiccbridge/notify-1-1.config.json
+      # - EUICCBRIDGE_NOTIFY_INTERVAL=30

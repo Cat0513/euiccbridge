@@ -47,17 +47,23 @@ def run_command(
     timeout: int = 20,
     env: Optional[dict] = None,
 ) -> CommandResult:
+    # Capture as bytes and decode ourselves via `_to_text` (errors="replace")
+    # rather than `text=True`, which uses *strict* UTF-8 decoding internally
+    # and raises an uncaught UnicodeDecodeError -- confirmed on real hardware
+    # probing a non-AT candidate serial port that echoed back non-UTF-8 noise
+    # bytes, which crashed the whole probe instead of just failing to match
+    # "OK" the way garbled-but-decodable noise would.
+    input_bytes = input_text.encode("utf-8") if input_text is not None else None
     try:
         proc = subprocess.run(
             list(args),
-            input=input_text,
-            text=True,
+            input=input_bytes,
             capture_output=True,
             timeout=timeout,
             env=env,
             check=False,
         )
-        return CommandResult(args=args, returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+        return CommandResult(args=args, returncode=proc.returncode, stdout=_to_text(proc.stdout), stderr=_to_text(proc.stderr))
     except subprocess.TimeoutExpired as exc:
         return CommandResult(
             args=args,

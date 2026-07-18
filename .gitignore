@@ -23,6 +23,10 @@ vohive-vm-transfer.tar.gz
 # and *.example.json are meant to be committed.
 euiccbridge.config.json
 scripts/*.config.json
+deploy/*.json
+!deploy/*.example.json
+deploy/data/*
+!deploy/data/.gitkeep
 
 # Python
 __pycache__/

@@ -269,3 +269,25 @@ serial at all -- `euiccbridge` falls back to the USB bus-port path (e.g.
 physically moving the device to a different USB port. If you rely on
 `default_device` in config, check `device list` again after replugging
 anything.
+
+## `lpac`'s official release binary fails with "libpcsclite.so.1: cannot open shared object file"
+
+**Symptom:** `lpac` (any subcommand, even `lpac version`) exits immediately
+with this error on a minimal Debian base image (e.g. `python:3.11-slim`,
+used by this project's `Dockerfile`) that has `libqmi-utils` installed but
+nothing else. `ldd /path/to/lpac` shows every other shared library
+resolving fine, with `libpcsclite.so.1 => not found` as the only failure --
+easy to dismiss as an unrelated PC/SC-smartcard-reader dependency (this
+project only uses lpac's QMI APDU backend, not a physical smartcard reader),
+but it's a hard link-time dependency of the official release binary, not an
+optional/dlopen'd one: the binary refuses to run at all until it's
+satisfied, regardless of which APDU backend you actually use.
+
+**Fix:** install `libpcsclite1` (Debian/Ubuntu package name) even though
+nothing in this project talks to a smartcard reader. Confirmed by building
+and running the container end-to-end: `ldd` alone is not a reliable
+build-time gate here -- it can exit 0 (build "succeeds") on a binary with a
+missing library, so a real invocation (e.g. `lpac version`) is the only way
+to confirm a build is actually usable, which is why `Dockerfile` chains a
+`grep -q "not found"` check onto the `ldd` output instead of trusting its
+exit code alone.

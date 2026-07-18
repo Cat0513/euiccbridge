@@ -1,0 +1,43 @@
+# euiccbridge control-plane container: AT/PDU SMS, eSIM (lpac), QMI/AT
+# diagnostics. Does NOT bring up the cellular data connection -- that stays
+# with the host's own network stack (e.g. OpenWrt's netifd/ModemManager
+# managing wwan0), so this container only needs the character devices
+# passed through, never --network host.
+FROM python:3.11-slim
+
+# lpac is intentionally not vendored in this repo (see README) -- fetched
+# from the official upstream release at build time instead. Pin the version
+# so builds are reproducible; bump deliberately.
+ARG LPAC_VERSION=v2.3.0
+ARG LPAC_ASSET=lpac-linux-x86_64-with-qmi.zip
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libqmi-utils \
+        libqmi-proxy \
+        libpcsclite1 \
+        socat \
+        curl \
+        ca-certificates \
+        unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+# "-with-qmi" build: this project's config.lpac_apdu defaults to "qmi", so
+# lpac needs its QMI APDU backend linked in, not just the plain build.
+RUN curl -fsSL -o /tmp/lpac.zip \
+        "https://github.com/estkme-group/lpac/releases/download/${LPAC_VERSION}/${LPAC_ASSET}" \
+    && unzip -o /tmp/lpac.zip lpac -d /usr/local/bin \
+    && chmod +x /usr/local/bin/lpac \
+    && rm /tmp/lpac.zip \
+    && ldd /usr/local/bin/lpac \
+    && ! ldd /usr/local/bin/lpac | grep -q "not found"
+
+WORKDIR /app
+COPY pyproject.toml ./
+COPY euiccbridge ./euiccbridge
+COPY scripts/sms_notify.py scripts/sms_email_notify.py ./scripts/
+RUN pip install --no-cache-dir .
+
+COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

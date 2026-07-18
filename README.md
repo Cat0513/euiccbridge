@@ -361,6 +361,39 @@ The `lpac_commands` section exists because `lpac` command flags can vary by
 build/distribution. Calibrate it on your target host with `lpac --help` and
 `lpac profile --help` before using write operations.
 
+## Docker Deployment
+
+For running on a host that also does other things (e.g. an OpenWrt router
+you don't want to touch the base system of) -- `Dockerfile` + `compose.yaml`
+in the repo root build a container with `python3`, `qmicli`, `socat`, and
+`lpac` (fetched from its official GitHub release at build time, not
+vendored). The container only gets the AT/QMI character devices passed
+through (`--device`, no `--network host`, no `--privileged`); it does not
+manage the actual cellular data connection -- that stays with the host's own
+network stack (e.g. OpenWrt's `netifd`/`ModemManager` managing `wwan0`), same
+separation of concerns as running euiccbridge directly on a VM.
+
+```bash
+cp deploy/config.example.json deploy/config.json   # then fill in real at_port/qmi_device/allowlist
+docker compose build
+docker compose up -d
+docker compose exec euiccbridge python3 -m euiccbridge --config /opt/euiccbridge/config.json doctor --json
+```
+
+The container's entrypoint (`scripts/docker-entrypoint.sh`) loops `sms sync`
+on an interval (`EUICCBRIDGE_SYNC_INTERVAL`, default 30s) as the in-container
+equivalent of the host `euiccbridge-sms-sync[@.]timer` systemd units -- useful
+on hosts with no systemd. One-off commands go through `docker compose exec`
+as shown above, not through the entrypoint. See the comments in
+`compose.yaml` for multi-device setups and enabling `sms_notify.py`.
+
+Optional: `deploy/config.json` without `at_port`/`qmi_device` pinned still
+works correctly (`resolve_device_config` re-discovers and locks around the
+AT/QMI probe on every call -- not a correctness or concurrency issue), it
+just re-probes every `sms sync` cycle instead of once. Pin `at_port`/
+`qmi_device` (values from `device list`) to skip that repeated probe if it
+matters for your setup; low priority otherwise.
+
 ## Troubleshooting
 
 See `docs/TROUBLESHOOTING.md` for real-hardware failure modes and fixes

@@ -1,0 +1,5 @@
+{
+  "cursor_path": "/var/lib/euiccbridge/notify.cursor",
+  "euiccbridge_config": "/opt/euiccbridge/config.json",
+  "hook_command": "python3 /app/scripts/sms_email_notify.py /opt/euiccbridge/email_notify.config.json"
+}
