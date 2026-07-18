@@ -28,6 +28,10 @@ deploy/*.json
 deploy/data/*
 !deploy/data/.gitkeep
 
+# Docker deployment secrets (SMTP password etc.) -- .env.example is the
+# tracked template, .env holds real values.
+.env
+
 # Python
 __pycache__/
 *.pyc

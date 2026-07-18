@@ -34,9 +34,13 @@ RUN curl -fsSL -o /tmp/lpac.zip \
 WORKDIR /app
 COPY pyproject.toml ./
 COPY euiccbridge ./euiccbridge
-COPY scripts/sms_notify.py scripts/sms_email_notify.py ./scripts/
-RUN pip install --no-cache-dir .
+COPY scripts/sms_notify.py scripts/sms_email_notify.py scripts/generate-config.py ./scripts/
+RUN pip install --no-cache-dir . && mkdir -p /opt/euiccbridge
 
+# Baked in as a sane default so the image is self-contained (e.g. `docker
+# run` without compose), but compose.yaml bind-mounts the host copy over
+# this path -- editing scripts/docker-entrypoint.sh and restarting the
+# container picks it up without an image rebuild.
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 

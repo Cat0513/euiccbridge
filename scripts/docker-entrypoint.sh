@@ -5,28 +5,52 @@
 # scripts/euiccbridge-sms-sync[@.]timer, for setups where running systemd
 # units on the host isn't wanted (e.g. OpenWrt has no systemd).
 #
-# Multi-device: EUICCBRIDGE_DEVICES is a space-separated list of device
-# labels (see `device list`), one `sms sync` loop per label -- the
-# in-container equivalent of running euiccbridge-sms-sync@<label>.timer once
-# per device. Leave it unset for the single-device case (auto-resolves,
-# same as before). EUICCBRIDGE_NOTIFY_CONFIG is likewise a space-separated
-# list of notify-config paths -- one per device, each with its own
-# cursor_path/device set inside that json (same "one instance per device"
-# rule documented in TROUBLESHOOTING.md for sms_notify.py).
+# Every JSON config file this needs (config.json, notify.config.json,
+# email_notify.config.json) is generated from environment variables on
+# every start -- see scripts/generate-config.py and .env.example. Edit
+# .env, not those JSON files directly; they get overwritten.
+#
+# Multi-device: by default this auto-discovers every physical device
+# `device list` can see (as long as its character devices were passed
+# through via `devices:` in compose.yaml -- see scripts/detect-devices.sh)
+# and runs one `sms sync` loop per device, no manual configuration needed.
+# Set EUICCBRIDGE_DEVICES (space-separated labels from `device list`) to
+# override -- e.g. to run only a subset. sms_notify.py auto-discovers the
+# same way, so the generated notify.config.json needs no per-device entries
+# either.
 #
 # One-off commands (device status, esim list, sms send, ...) don't go
 # through this script -- run them with:
 #   docker compose exec euiccbridge python3 -m euiccbridge --config "$EUICCBRIDGE_CONFIG" --device <label> <args>
 set -eu
 
+python3 /app/scripts/generate-config.py
+
 CONFIG="${EUICCBRIDGE_CONFIG:-/opt/euiccbridge/config.json}"
 SYNC_INTERVAL="${EUICCBRIDGE_SYNC_INTERVAL:-30}"
 NOTIFY_INTERVAL="${EUICCBRIDGE_NOTIFY_INTERVAL:-30}"
 DEVICES="${EUICCBRIDGE_DEVICES:-}"
 NOTIFY_CONFIGS="${EUICCBRIDGE_NOTIFY_CONFIG:-}"
+if [ -z "$NOTIFY_CONFIGS" ] && [ -f /opt/euiccbridge/notify.config.json ]; then
+    NOTIFY_CONFIGS="/opt/euiccbridge/notify.config.json"
+fi
 
 echo "[entrypoint] pre-flight doctor check (informational, not fatal):"
 python3 -m euiccbridge --config "$CONFIG" doctor --json || true
+
+if [ -z "$DEVICES" ]; then
+    DEVICES=$(python3 -m euiccbridge --config "$CONFIG" device list --json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    print(" ".join(d["label"] for d in data.get("devices", [])))
+except Exception:
+    pass
+' || true)
+    if [ -n "$DEVICES" ]; then
+        echo "[entrypoint] auto-discovered device(s): $DEVICES"
+    fi
+fi
 
 sync_loop() {
     device_args=""

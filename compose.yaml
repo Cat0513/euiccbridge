@@ -1,7 +1,9 @@
 # Deployment target: OpenWrt (x86) or any Linux host with Docker, alongside
 # whatever else already runs there (e.g. OpenWrt's own netifd/ModemManager
 # handling the actual cellular data connection -- this container never
-# touches that, see Dockerfile). Build + run from the repo root:
+# touches that, see Dockerfile). Setup:
+#   cp .env.example .env                 # fill in real values, see .env.example
+#   ./scripts/detect-devices.sh          # fills in devices: below from attached hardware
 #   docker compose build
 #   docker compose up -d
 #   docker compose exec euiccbridge python3 -m euiccbridge --config /opt/euiccbridge/config.json device list --json
@@ -10,14 +12,14 @@
 # host (reuses core.device_topology's discovery/locking instead of splitting
 # into one container per device -- see project notes on why: a future
 # WebAPI/MCP server benefits from a single process that can see every
-# attached device, the same way the CLI already does). List every device's
-# character devices below, then set EUICCBRIDGE_DEVICES (see environment:)
-# to the space-separated labels from `device list` so the entrypoint runs
-# one `sms sync` loop per device instead of guessing.
-#
-# Below reflects a validated two-device deployment (labels "1-1" and
-# "2-1.2.3"); adjust device nodes/labels/notify configs to match your own
-# `device list` output.
+# attached device, the same way the CLI already does). The entrypoint
+# auto-discovers every device `device list` can see and runs one `sms sync`
+# (and, if SMTP is configured in .env, notify) loop per device -- no manual
+# per-device configuration anywhere. Re-run scripts/detect-devices.sh +
+# `docker compose up -d --force-recreate` whenever a physical modem is
+# plugged in or removed (the one step that can't be automated away: Docker
+# needs a device's character devices passed through before the container
+# can see it at all).
 services:
   euiccbridge:
     build:
@@ -26,7 +28,10 @@ services:
     image: euiccbridge:latest
     container_name: euiccbridge
     restart: unless-stopped
+    env_file:
+      - .env
     devices:
+      # BEGIN device-passthrough (managed by scripts/detect-devices.sh -- do not hand-edit, regenerate instead)
       - /dev/ttyUSB0:/dev/ttyUSB0
       - /dev/ttyUSB1:/dev/ttyUSB1
       - /dev/ttyUSB2:/dev/ttyUSB2
@@ -37,20 +42,15 @@ services:
       - /dev/ttyUSB7:/dev/ttyUSB7
       - /dev/cdc-wdm0:/dev/cdc-wdm0
       - /dev/cdc-wdm1:/dev/cdc-wdm1
+      # END device-passthrough
     volumes:
-      - ./deploy/config.json:/opt/euiccbridge/config.json:ro
+      # Persistent state only (SMS db, audit log, sync cursors, device
+      # locks) -- config.json/notify.config.json/email_notify.config.json
+      # are generated inside the container from .env on every start, not
+      # bind-mounted (see scripts/generate-config.py).
       - ./deploy/data:/var/lib/euiccbridge
-      # One notify config per device that should email on new SMS -- each
-      # with its own cursor_path/device (see deploy/notify.config.example.json).
-      - ./deploy/notify.config.json:/opt/euiccbridge/notify.config.json:ro
-      - ./deploy/notify-1-1.config.json:/opt/euiccbridge/notify-1-1.config.json:ro
-      - ./deploy/email_notify.config.json:/opt/euiccbridge/email_notify.config.json:ro
+      # Bind-mounted (not baked into the image) so editing this file and
+      # restarting the container picks it up without a rebuild.
+      - ./scripts/docker-entrypoint.sh:/usr/local/bin/docker-entrypoint.sh:ro
     environment:
-      - TZ=Asia/Shanghai
       - EUICCBRIDGE_CONFIG=/opt/euiccbridge/config.json
-      - EUICCBRIDGE_SYNC_INTERVAL=30
-      # Space-separated device labels from `device list`.
-      - EUICCBRIDGE_DEVICES=1-1 2-1.2.3
-      # Space-separated notify-config paths, one per device (see volumes: above).
-      - EUICCBRIDGE_NOTIFY_CONFIG=/opt/euiccbridge/notify.config.json /opt/euiccbridge/notify-1-1.config.json
-      # - EUICCBRIDGE_NOTIFY_INTERVAL=30

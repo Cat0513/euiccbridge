@@ -292,12 +292,12 @@ knowing about if you're bringing up your own hardware — see
 - `scripts/sms_notify.py` is a separate, optional consumer script
   (deliberately **not** part of the `euiccbridge` package — it's
   policy/orchestration, reading the stable CLI JSON contract, not a
-  capability) — see `scripts/sms_notify.config.example.json` for its config
-  shape. It runs with `--reveal`, so point `hook_command`/`webhook_url` at a
-  target you trust with real numbers/text. Set `device` in its config if
-  more than one physical device is attached (same label as `--device`) --
-  run one `sms_notify.py` instance, each with its own `cursor_path` and
-  `device`, per device you want notifications for.
+  capability). It runs with `--reveal`, so point `hook_command`/
+  `webhook_url` at a target you trust with real numbers/text. See its
+  docstring for the three config shapes it accepts (auto-discover,
+  explicit multi-device, legacy single-device) -- the Docker deployment
+  below generates the auto-discover shape for you from `.env`, so most
+  setups never need to hand-write this file at all.
 - `scripts/sms_email_notify.py` is a ready-made `hook_command` target that
   emails each new message via SMTP (see
   `scripts/sms_email_notify.config.example.json` -- use an app-specific
@@ -373,26 +373,48 @@ manage the actual cellular data connection -- that stays with the host's own
 network stack (e.g. OpenWrt's `netifd`/`ModemManager` managing `wwan0`), same
 separation of concerns as running euiccbridge directly on a VM.
 
+Deployment needs exactly two manual edits -- one file for secrets/settings,
+one script run for hardware -- everything else is generated or
+auto-discovered:
+
 ```bash
-cp deploy/config.example.json deploy/config.json   # then fill in real at_port/qmi_device/allowlist
+cp .env.example .env                # fill in SMS allowlist / SMTP settings
+./scripts/detect-devices.sh         # fills in devices: in compose.yaml from attached hardware
 docker compose build
 docker compose up -d
 docker compose exec euiccbridge python3 -m euiccbridge --config /opt/euiccbridge/config.json doctor --json
 ```
 
-The container's entrypoint (`scripts/docker-entrypoint.sh`) loops `sms sync`
-on an interval (`EUICCBRIDGE_SYNC_INTERVAL`, default 30s) as the in-container
-equivalent of the host `euiccbridge-sms-sync[@.]timer` systemd units -- useful
-on hosts with no systemd. One-off commands go through `docker compose exec`
-as shown above, not through the entrypoint. See the comments in
-`compose.yaml` for multi-device setups and enabling `sms_notify.py`.
+`.env` is the single source of truth for settings (SMS allowlist/daily
+limit, SMTP credentials for email notification, sync/notify intervals) --
+`scripts/generate-config.py` writes `config.json`/`notify.config.json`/
+`email_notify.config.json` under `/opt/euiccbridge` inside the container
+from it on every start. Leave `EUICCBRIDGE_SMTP_HOST` empty to skip email
+notification entirely (`sms sync` still runs). Don't hand-edit those
+generated JSON files -- edit `.env` and restart
+(`docker compose up -d --force-recreate` picks up `.env` changes; a plain
+restart of an already-running container does not re-read it).
 
-Optional: `deploy/config.json` without `at_port`/`qmi_device` pinned still
-works correctly (`resolve_device_config` re-discovers and locks around the
-AT/QMI probe on every call -- not a correctness or concurrency issue), it
-just re-probes every `sms sync` cycle instead of once. Pin `at_port`/
-`qmi_device` (values from `device list`) to skip that repeated probe if it
-matters for your setup; low priority otherwise.
+`scripts/detect-devices.sh` regenerates the `devices:` block in
+`compose.yaml` (between marker comments) from whatever `/dev/ttyUSB*`/
+`/dev/cdc-wdm*` character devices are currently attached -- re-run it (then
+`docker compose up -d --force-recreate`) whenever a physical modem is
+plugged in or removed. This is the one step that can't be generated away:
+Docker needs a device's character devices passed through before the
+container can see it at all, so there's an unavoidable chicken-and-egg
+step here (attach hardware -> tell Docker about it -> only then can
+anything inside the container discover it).
+
+Once a device's character devices are passed through, everything else is
+automatic: the entrypoint (`scripts/docker-entrypoint.sh`, bind-mounted so
+editing it and restarting the container is enough -- no rebuild needed)
+auto-discovers every device `device list` can see and loops `sms sync`
+(`EUICCBRIDGE_SYNC_INTERVAL`, default 30s) and, if SMTP is configured,
+notify per device -- the in-container equivalent of the host
+`euiccbridge-sms-sync[@.]timer` systemd units, useful on hosts with no
+systemd. Set `EUICCBRIDGE_DEVICES` (space-separated labels, in `.env`)
+only to override auto-discovery, e.g. to run a subset. One-off commands go
+through `docker compose exec` as shown above, not through the entrypoint.
 
 ## Troubleshooting
 
