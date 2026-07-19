@@ -44,6 +44,14 @@ class Config:
     lpac_http: str = "curl"
     lpac_qmi_device: Optional[str] = None
     lpac_at_device: Optional[str] = None
+    # AT-only mode: when False, skip every supplementary QMI query (the
+    # `qmi` section of `device status`, doctor's QMI check). The QMI info is
+    # redundant with the AT-derived radio/data fields, so this loses nothing
+    # functional -- it exists for hardware whose QMI stack is unusable (e.g.
+    # the qmi_wwan_q driver where qmicli leaks a CID on every call and wedges
+    # the modem; see docs/TROUBLESHOOTING.md). Pair with lpac_apdu="at" to
+    # avoid QMI entirely. Set via EUICCBRIDGE_QMI in .env.
+    qmi_status_enabled: bool = True
     auto_process_notifications: bool = True
     lpac_commands: Dict[str, List[str]] = field(default_factory=dict)
 

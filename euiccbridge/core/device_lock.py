@@ -17,6 +17,7 @@ import contextlib
 import fcntl
 import os
 import re
+import threading
 import time
 from typing import TYPE_CHECKING, Optional
 
@@ -29,6 +30,15 @@ LOCK_DIR = "/var/lib/euiccbridge/locks"
 DEFAULT_LOCK_TIMEOUT = 20.0
 _POLL_INTERVAL = 0.2
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
+_HELD_LOCKS = threading.local()
+
+
+def _held_keys() -> set[str]:
+    keys = getattr(_HELD_LOCKS, "keys", None)
+    if keys is None:
+        keys = set()
+        _HELD_LOCKS.keys = keys
+    return keys
 
 
 def lock_key_for_config(config: "Config") -> Optional[str]:
@@ -65,6 +75,14 @@ def device_lock(key: Optional[str], timeout: float = DEFAULT_LOCK_TIMEOUT):
     if not key:
         yield
         return
+    held = _held_keys()
+    if key in held:
+        # Core transactions call lower-level operations that also use this
+        # context manager. Re-entering in the same thread must not open a
+        # second fd and deadlock against our own flock; other processes and
+        # threads still contend normally.
+        yield
+        return
     os.makedirs(LOCK_DIR, exist_ok=True)
     path = _lock_path(key)
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -78,9 +96,11 @@ def device_lock(key: Optional[str], timeout: float = DEFAULT_LOCK_TIMEOUT):
                 if time.monotonic() >= deadline:
                     raise SafetyError(f"device '{key}' is busy (locked by another euiccbridge process); try again")
                 time.sleep(_POLL_INTERVAL)
+        held.add(key)
         try:
             yield
         finally:
+            held.discard(key)
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)

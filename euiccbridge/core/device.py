@@ -153,14 +153,41 @@ def resolve_device_config(config: Config, device: Optional[str] = None) -> Confi
         labels = [d["label"] for d in devices]
         raise SafetyError(f"{len(devices)} devices found ({labels}) but none selected -- pass --device <label>")
 
-    # the probing below sends real AT/QMI commands to find which of this
-    # device's several candidate ports actually answers -- exactly the
+    # the AT probing below sends real AT commands to find which of this
+    # device's several ttyUSB* candidates actually answers -- exactly the
     # operation that collided with a concurrent sms-sync/notify run on real
     # hardware before at_port/qmi_device pinning removed the *repeated*
     # case; still needs protection for the first-resolution / unpinned case.
+    qmi_candidates = chosen["qmi_devices"]
     with device_lock(chosen["label"]):
         at_port = config.at_port or find_responsive_port_among(chosen["at_ports"])
-        qmi_device = config.qmi_device or find_working_qmi_device_among(chosen["qmi_devices"])
+        if config.qmi_device:
+            qmi_device = config.qmi_device
+        elif len(qmi_candidates) == 1:
+            # Exactly one QMI node for this device -> use it directly and do
+            # NOT probe. The probe (find_working_qmi_device_among) exists only
+            # to pick among *multiple* candidates; with a single one it adds
+            # no information but costs a qmicli QMI transaction on every call.
+            # That matters because resolve_device_config runs at the start of
+            # every operation -- including the background sms-sync loop, which
+            # is otherwise pure AT and needs no QMI at all. On firmware where
+            # qmicli's client *release* hangs (these qmi_wwan_q EC25 units --
+            # see TROUBLESHOOTING.md, the "couldn't release client" errors),
+            # each such probe leaks a QMI CID; a 30s sms-sync loop then slowly
+            # exhausts the modem's small CID pool until QMI wedges entirely
+            # and only a USB power-cycle recovers it. Skipping the pointless
+            # probe removes that continuous leak.
+            qmi_device = qmi_candidates[0]
+        else:
+            # Multiple candidates: probe to pick a working one, but still fall
+            # back to the chosen device's *own* first node rather than None --
+            # None let get_device_status/get_qmi_status fall back to a
+            # system-wide QMI scan that crosses into another physical device's
+            # node, silently reporting the wrong SIM's QMI data. The AT side
+            # deliberately has no such fallback: a device has several ttyUSB*
+            # and only one answers AT, so there the probe is the only way to
+            # know which.
+            qmi_device = find_working_qmi_device_among(qmi_candidates) or (qmi_candidates[0] if qmi_candidates else None)
     interface = config.interface or (chosen["interfaces"][0] if chosen["interfaces"] else None)
     return dataclasses.replace(
         config,
@@ -318,5 +345,12 @@ def get_device_status(config: Optional[Config] = None, *, redact: bool = True) -
             "pdp_active": parse_pdp_active(outputs["AT+CGACT?"]),
             "pdp_address": parse_pdp_address(outputs["AT+CGPADDR"]),
         }
-        status["qmi"] = get_qmi_status(config, redact=redact)
+        # The QMI section is supplementary -- signal/registration/data above
+        # all come from AT, and diagnose_data_connection reads none of the
+        # qmi fields. AT-only mode skips it entirely so nothing touches an
+        # unusable QMI stack (qmi_wwan_q CID leak; see TROUBLESHOOTING.md).
+        if config.qmi_status_enabled:
+            status["qmi"] = get_qmi_status(config, redact=redact)
+        else:
+            status["qmi"] = {"skipped": "qmi disabled (AT-only mode)"}
         return status

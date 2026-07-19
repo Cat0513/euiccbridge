@@ -291,3 +291,119 @@ missing library, so a real invocation (e.g. `lpac version`) is the only way
 to confirm a build is actually usable, which is why `Dockerfile` chains a
 `grep -q "not found"` check onto the `ldd` output instead of trusting its
 exit code alone.
+
+## `qmicli` fails with "Cannot automatically select QMI/MBIM mode" on every device
+
+**Symptom:** `qmicli -d /dev/cdc-wdmN --device-open-proxy --dms-get-ids`
+fails with `error: couldn't open the QmiDevice: Cannot automatically select
+QMI/MBIM mode` (preceded by a warning: `couldn't detect transport type of
+port: unexpected usb driver detected: qmi_wwan_q`) -- **for every /dev/
+cdc-wdm* device on the host**, not just one. Confirmed on real two-device
+hardware, this silently broke QMI-device selection for *both* physical
+modems identically: `device status`'s `qmi` section came back with every
+field `null` and `device` always pinned to whichever `/dev/cdc-wdm*` node
+happened to be first in system-enumeration order, regardless of which
+`--device` was actually requested -- and `esim list`/`esim info` reported
+"no eUICC" for a card that genuinely had one, because the eSIM check was
+silently always querying the wrong physical device's QMI channel.
+
+**Why:** these DJI-rebranded Quectel EC25 units report driver `qmi_wwan_q`
+(a Quectel-specific driver variant) rather than the generic `qmi_wwan`
+libqmi's automatic transport-type detection expects. `qmicli` refuses to
+proceed at all without knowing the transport type, so *every* probe fails
+identically -- `find_working_qmi_device_among()` (`core/qmi.py`) then
+returns `None` for every device, and `resolve_device_config()` /
+`get_qmi_status()` fall back to a naive "first device found system-wide"
+default instead of the one actually selected, silently mixing up which
+physical modem's QMI data gets reported (the same class of bug that
+motivated `device_topology.py`'s AT-port device grouping in the first
+place, except this specific QMI code path still had the gap).
+
+**Fix (two parts):**
+
+1. Pass `--device-open-qmi` to force QMI mode explicitly, skipping the
+   failing auto-detection (`core/qmi.py`'s `_qmicli()`). Verified on real
+   hardware: each device then reports its own distinct IMEI via `qmicli`.
+
+2. `resolve_device_config()` no longer probes QMI at all for a device with
+   a single `/dev/cdc-wdm*` node -- it pins that node directly. A physical
+   device has exactly one QMI node, so the probe (which exists only to pick
+   among *multiple* candidates) added no information but cost a `qmicli`
+   QMI transaction on *every* call. That was actively harmful for two
+   reasons found on real hardware:
+   - **Continuous CID leak → the modem QMI wedges over time.** These
+     `qmi_wwan_q` units have a firmware bug where `qmicli`'s *client
+     release* hangs (`error: couldn't release client: ... Transaction
+     timed out` / `endpoint hangup`), leaking one QMI CID per probe.
+     `resolve_device_config()` runs at the *start of every operation* --
+     including the background **sms-sync and sms-notify loops**, which are
+     otherwise pure AT and need no QMI at all. A 30s loop probing QMI every
+     cycle slowly exhausts the modem's small CID pool until *all* QMI on
+     that device fails (`CID allocation failed`) and only a **USB
+     power-cycle** recovers it. This presented as "eSIM/QMI works right
+     after a reboot, then wedges again after a few minutes." Skipping the
+     pointless probe removes the leak: the AT-only background loops no
+     longer touch QMI.
+   - **Cross-device fallback masking the failure.** Before, any probe
+     failure left `qmi_device` unset, and `get_device_status`/
+     `get_qmi_status` fell back to a *system-wide* QMI scan that could land
+     on a different physical device's node -- silently reporting the wrong
+     SIM's QMI data. Pinning the chosen device's own node (single
+     candidate) or falling back to its own first node (multiple candidates)
+     means a failure at worst reports *that* device's honest error, never
+     another device's data.
+
+   The AT side deliberately keeps its probe: a device exposes several
+   `ttyUSB*` and only one answers AT, so there the probe is the only way to
+   identify the right port -- and AT is stateless (no CID/client to leak).
+
+**If a modem's QMI is already wedged** (CID pool exhausted from before this
+fix, or from a crashed host `ModemManager` that grabbed the channel), no
+software reset recovers it -- not a container restart, not `AT+CFUN=1,1`,
+not a `sysfs` `authorized` toggle (none cut VBUS power). Physically
+unplug/replug that modem's USB (full power cycle), then
+`./scripts/detect-devices.sh` + `docker compose up -d --force-recreate`.
+Also stop/disable any host-side modem manager (OpenWrt: `ModemManager`,
+`luci-app-modem`, `luci-app-hypermodem`) -- they contend for the same QMI
+control channel; euiccbridge is AT/QMI-direct and needs sole ownership.
+
+**The definitive fix when `qmicli` client-release genuinely hangs on your
+hardware (AT-only mode):** the mitigations above reduce QMI churn but the
+`couldn't release client` leak is a firmware/driver defect -- *any* QMI use
+still leaks, so the modem re-wedges eventually. If your modem's AT channel
+is reliable (SMS/status/data work) but its QMI isn't, stop using QMI
+entirely: set **`EUICCBRIDGE_QMI=off`** in `.env` (AT-only mode). This:
+- routes eSIM APDUs over AT (`LPAC_APDU=at`, `AT+CSIM`/`AT+CCHO`/`AT+CGLA`)
+  instead of QMI, and
+- skips every supplementary QMI query (the `qmi` section of `device status`,
+  doctor's QMI check) -- these are redundant with the AT-derived
+  signal/registration/data fields, which is why `data diagnose` never read
+  them.
+
+With `EUICCBRIDGE_QMI=off`, no code path touches the QMI driver, so nothing
+leaks and nothing wedges -- SMS, status, data, and the WebUI stay solid.
+Whether *eSIM* also works then depends on your modem supporting the eUICC
+APDU AT commands; verify once with:
+`docker compose exec euiccbridge sh -c 'LPAC_APDU=at LPAC_APDU_AT_DEVICE=/dev/ttyUSBn lpac chip info'`
+(use the device's responsive AT port). If that returns chip/EID info, eSIM
+works over AT; if it errors, that modem simply can't do eSIM (use a
+different eUICC reader for the card) -- but the rest of the system is still
+stable, which QMI mode on this hardware never was.
+
+**Important gotcha when testing the lpac AT backend:** run it in a
+*contention-free* container, or the background sms-sync loops (which open
+the same AT port every cycle) will interrupt lpac's eUICC session mid-init
+and give a misleading `euicc_init` failure. Stop the main container first
+and use a throwaway one:
+`docker compose stop euiccbridge && docker compose run --rm --entrypoint sh euiccbridge -c 'LPAC_APDU=at LPAC_APDU_AT_DEVICE=/dev/ttyUSBn lpac chip info' && docker compose start euiccbridge`.
+
+**On the DJI-rebranded EC25 units specifically, eSIM is not possible at
+all** -- confirmed in a clean isolated test: `AT+CSIM=?` returns `OK` but
+lpac reports **`Device missing AT+CCHO support`**, i.e. the firmware lacks
+the logical-channel-open command needed to reach the eUICC's ISD-R applet.
+Combined with the unusable `qmi_wwan_q` QMI path, *neither* backend can talk
+to a eUICC on these units. That's a firmware limitation of the modem, not a
+euiccbridge issue -- use a dedicated eUICC/smartcard reader (PC/SC, lpac's
+`pcsc` backend) or a modem with working QMI or AT+CCHO for eSIM management.
+AT-only mode is still the right setting for these units: it makes SMS,
+status, data, and the WebUI permanently stable (no QMI wedging).

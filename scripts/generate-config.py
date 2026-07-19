@@ -36,7 +36,7 @@ def _bool_env(name: str, default: bool) -> bool:
     value = os.environ.get(name)
     if value is None or value.strip() == "":
         return default
-    return value.strip().lower() not in ("false", "0", "no")
+    return value.strip().lower() not in ("false", "0", "no", "off")
 
 
 def generate(config_dir: str = CONFIG_DIR) -> dict:
@@ -45,9 +45,18 @@ def generate(config_dir: str = CONFIG_DIR) -> dict:
     os.makedirs(config_dir, exist_ok=True)
 
     allowed_numbers = [n.strip() for n in os.environ.get("EUICCBRIDGE_SMS_ALLOWED_NUMBERS", "").split(",") if n.strip()]
+    # AT-only mode: EUICCBRIDGE_QMI=off routes eSIM over AT and skips every
+    # supplementary QMI query -- for hardware whose QMI stack is unusable
+    # (qmi_wwan_q CID leak; see docs/TROUBLESHOOTING.md). EUICCBRIDGE_LPAC_APDU
+    # overrides the eSIM backend explicitly if you need something other than
+    # what the QMI on/off default implies.
+    qmi_enabled = _bool_env("EUICCBRIDGE_QMI", True)
+    lpac_apdu = os.environ.get("EUICCBRIDGE_LPAC_APDU", "").strip() or ("qmi" if qmi_enabled else "at")
     config = {
         "sms_allowed_numbers": allowed_numbers,
         "sms_daily_limit": int(os.environ.get("EUICCBRIDGE_SMS_DAILY_LIMIT", "5") or "5"),
+        "lpac_apdu": lpac_apdu,
+        "qmi_status_enabled": qmi_enabled,
     }
     with open(os.path.join(config_dir, "config.json"), "w", encoding="utf-8") as fh:
         json.dump(config, fh, indent=2)

@@ -77,6 +77,36 @@ class ResolveDeviceConfigTests(unittest.TestCase):
         result = resolve_device_config(Config(default_device="5-3"), device="5-2")
         self.assertEqual(result.at_port, "/dev/ttyUSB7")
 
+    @patch("euiccbridge.core.device.find_responsive_port_among", return_value="/dev/ttyUSB7")
+    @patch("euiccbridge.core.device.find_working_qmi_device_among")
+    @patch("euiccbridge.core.device.discover_devices", return_value=[_DEVICE_A, _DEVICE_B])
+    def test_single_qmi_node_skips_the_probe(self, _discover, mock_qmi_probe, _at):
+        # Regression: a device with exactly one QMI node must be pinned to it
+        # WITHOUT calling the qmicli working-probe. The probe leaks a QMI CID
+        # on firmware whose client-release hangs (qmi_wwan_q EC25 units), and
+        # resolve_device_config runs every sms-sync cycle -- so probing here
+        # slowly wedged the modem's QMI even though SMS never needs QMI. With a
+        # single candidate there's nothing to pick, so the probe must be skipped.
+        result = resolve_device_config(Config(), device="5-2")
+        self.assertEqual(result.qmi_device, "/dev/cdc-wdm1")  # device B's own node
+        self.assertEqual(result.lpac_qmi_device, "/dev/cdc-wdm1")
+        mock_qmi_probe.assert_not_called()
+
+    @patch("euiccbridge.core.device.find_responsive_port_among", return_value="/dev/ttyUSB9")
+    @patch("euiccbridge.core.device.find_working_qmi_device_among", return_value=None)
+    @patch("euiccbridge.core.device.discover_devices")
+    def test_multi_qmi_node_probe_failure_falls_back_to_first_own_node(self, mock_discover, _qmi, _at):
+        # When a device genuinely has multiple QMI candidates, we probe -- but
+        # a probe failure must still fall back to one of the device's OWN nodes,
+        # never None (which let a system-wide scan cross into another device).
+        multi = {
+            "label": "9-9", "serial": None, "usb_path": "9-9",
+            "at_ports": ["/dev/ttyUSB9"], "qmi_devices": ["/dev/cdc-wdm8", "/dev/cdc-wdm9"], "interfaces": [],
+        }
+        mock_discover.return_value = [multi]
+        result = resolve_device_config(Config(), device="9-9")
+        self.assertEqual(result.qmi_device, "/dev/cdc-wdm8")  # first of the device's own candidates
+
 
 if __name__ == "__main__":
     unittest.main()

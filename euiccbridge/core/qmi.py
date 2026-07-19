@@ -10,7 +10,19 @@ from .security import mask_identifier
 
 
 def _qmicli(device: str, arg: str, timeout: int = 20) -> str:
-    result = run_command(["qmicli", "-d", device, "--device-open-proxy", arg], timeout=timeout)
+    # --device-open-qmi: this hardware's /dev/cdc-wdm* nodes report driver
+    # "qmi_wwan_q" (a Quectel-specific variant), which qmicli's automatic
+    # transport-type detection doesn't recognize -- without this flag it
+    # fails outright with "Cannot automatically select QMI/MBIM mode" for
+    # every device, not just some, which meant callers upstream of here
+    # (find_working_qmi_device_among, resolve_device_config) always failed
+    # to resolve a device-specific QMI channel and silently fell back to
+    # whichever device happened to be first in the system-wide list --
+    # confirmed on real two-device hardware to report the wrong physical
+    # SIM's data (or "no eSIM" for a card that actually has one) regardless
+    # of which device was requested. Forcing QMI mode explicitly restores
+    # correct per-device selection.
+    result = run_command(["qmicli", "-d", device, "--device-open-proxy", "--device-open-qmi", arg], timeout=timeout)
     return result.stdout + result.stderr
 
 

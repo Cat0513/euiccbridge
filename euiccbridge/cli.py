@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
 
@@ -78,6 +79,11 @@ def build_parser() -> argparse.ArgumentParser:
     sms_list.add_argument("--since-id", type=int, default=None, help="only return messages with id greater than this (oldest-first, for cursor-based polling)")
     sms_sync_parser = sms_sub.add_parser("sync")
     sms_sync_parser.add_argument("--json", action="store_true")
+    sms_sync_parser.add_argument(
+        "--skip-if-busy",
+        action="store_true",
+        help="background mode: report a retryable skip instead of waiting for a device lock",
+    )
     sms_allowlist = sms_sub.add_parser("allowlist")
     sms_allowlist_sub = sms_allowlist.add_subparsers(dest="allowlist_command", required=True)
     sms_allowlist_sub.add_parser("list").add_argument("--json", action="store_true")
@@ -112,6 +118,13 @@ def main(argv: list[str] | None = None) -> int:
             return print_result(run_doctor(config, device=args.device), args.json)
         if args.area == "device" and args.command == "list":
             return print_result({"ok": True, "devices": discover_devices()}, args.json)
+        if args.area == "sms" and args.command == "list" and args.no_sync:
+            # Local-store reads must not resolve/probe modem hardware. This
+            # path is used by sms_notify and must remain independent of AT,
+            # QMI, and the device lock.
+            if args.device:
+                config = dataclasses.replace(config, device_label=args.device)
+            return print_result(list_sms(config, sync=False, reveal=args.reveal, since_id=args.since_id), args.json)
         config = resolve_device_config(config, args.device)
         if args.area == "device" and args.command == "status":
             return print_result(get_device_status(config, redact=not args.no_redact), args.json)
@@ -139,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "list":
                 return print_result(list_sms(config, sync=not args.no_sync, reveal=args.reveal, since_id=args.since_id), args.json)
             if args.command == "sync":
-                return print_result(sms_sync(config), args.json)
+                return print_result(sms_sync(config, skip_if_busy=args.skip_if_busy), args.json)
             if args.command == "allowlist":
                 if args.allowlist_command == "list":
                     return print_result(list_sms_allowlist(args.config), args.json)
@@ -159,4 +172,3 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     parser.error("unhandled command")
     return 2
-

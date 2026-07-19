@@ -22,6 +22,10 @@
 # One-off commands (device status, esim list, sms send, ...) don't go
 # through this script -- run them with:
 #   docker compose exec euiccbridge python3 -m euiccbridge --config "$EUICCBRIDGE_CONFIG" --device <label> <args>
+#
+# Web API: started only if EUICCBRIDGE_API_KEY is set in .env (the API
+# itself also refuses to start without a key -- this gate just avoids a
+# pointless restart-loop when it's intentionally left unconfigured).
 set -eu
 
 python3 /app/scripts/generate-config.py
@@ -65,7 +69,10 @@ sync_loop() {
         # failure on device A silently ended device A's sync loop forever
         # while device B's kept running untouched. Log and retry next
         # cycle instead.
-        python3 -m euiccbridge --config "$CONFIG" $device_args sms sync --json || true
+        # Background polling must never compete with an interactive eSIM
+        # transaction. The core lock remains authoritative; this flag makes
+        # a busy device a successful, retryable skip for the next cycle.
+        python3 -m euiccbridge --config "$CONFIG" $device_args sms sync --skip-if-busy --json || true
         sleep "$SYNC_INTERVAL"
     done
 }
@@ -74,6 +81,15 @@ notify_loop() {
     while true; do
         python3 /app/scripts/sms_notify.py "$1" || true
         sleep "$NOTIFY_INTERVAL"
+    done
+}
+
+web_loop() {
+    while true; do
+        # `|| true` here too: a uvicorn crash must restart, not silently
+        # leave the API dead while `wait` blocks on the other loops' pids.
+        python3 -m euiccbridge.web_api || true
+        sleep 5
     done
 }
 
@@ -93,6 +109,13 @@ for notify_config in $NOTIFY_CONFIGS; do
     notify_loop "$notify_config" &
     pids="$pids $!"
 done
+
+if [ -n "${EUICCBRIDGE_API_KEY:-}" ]; then
+    web_loop &
+    pids="$pids $!"
+else
+    echo "[entrypoint] EUICCBRIDGE_API_KEY not set -- web API disabled"
+fi
 
 trap 'kill $pids 2>/dev/null' TERM INT
 wait $pids

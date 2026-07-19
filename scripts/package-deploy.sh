@@ -14,7 +14,7 @@ OUT="${1:-dist/euiccbridge-deploy.tar.gz}"
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
 
-mkdir -p "$STAGE/scripts" "$STAGE/deploy/data"
+mkdir -p "$STAGE/scripts" "$STAGE/deploy/data" "$STAGE/webui"
 
 cp Dockerfile compose.yaml .dockerignore .env.example pyproject.toml "$STAGE/"
 cp -R euiccbridge "$STAGE/euiccbridge"
@@ -24,6 +24,7 @@ cp scripts/docker-entrypoint.sh \
    scripts/sms_notify.py \
    scripts/sms_email_notify.py \
    "$STAGE/scripts/"
+cp webui/nginx.conf webui/index.html webui/app.js webui/style.css "$STAGE/webui/"
 touch "$STAGE/deploy/data/.gitkeep"
 
 # .env deliberately NOT included -- it holds real SMTP credentials/allowlist

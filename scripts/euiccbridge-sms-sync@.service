@@ -12,5 +12,5 @@ WorkingDirectory=/home/debian/euiccbridge-src
 # not just fail cleanly. Pinning removes the repeated probe entirely. Regenerate
 # /opt/euiccbridge/hooks/config-%i.json (at_port/qmi_device/interface/device_label
 # from `euiccbridge device list`) if the device is ever unplugged and replugged.
-ExecStart=/usr/bin/python3 -m euiccbridge --config /opt/euiccbridge/hooks/config-%i.json sms sync --json
+ExecStart=/usr/bin/python3 -m euiccbridge --config /opt/euiccbridge/hooks/config-%i.json sms sync --skip-if-busy --json
 User=root

@@ -111,11 +111,19 @@ def _group_and_decode(entries: List[Dict]) -> List[Dict]:
     return ready
 
 
-def sms_sync(config: Optional[Config] = None) -> dict:
+def sms_sync(config: Optional[Config] = None, *, skip_if_busy: bool = False) -> dict:
     """Pull messages off the modem, persist them to the local store, and
     clear modem storage so it never fills up. Safe to call repeatedly."""
     config = config or Config()
-    with device_lock(lock_key_for_config(config)):
+    lock_key = lock_key_for_config(config)
+    try:
+        lock_context = device_lock(lock_key, timeout=0 if skip_if_busy else 20)
+        lock_context.__enter__()
+    except SafetyError:
+        if skip_if_busy:
+            return {"ok": True, "skipped": True, "reason": "device_busy", "retryable": True}
+        raise
+    try:
         at_port = find_responsive_at_port(config)
         if not at_port:
             return {"ok": False, "error": "no AT port found"}
@@ -148,6 +156,8 @@ def sms_sync(config: Optional[Config] = None) -> dict:
             ingested += 1
 
         return {"ok": True, "ingested": ingested, "pending_on_modem": len(entries) - sum(len(i["indexes"]) for i in ready)}
+    finally:
+        lock_context.__exit__(None, None, None)
 
 
 def list_sms(

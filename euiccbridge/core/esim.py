@@ -41,10 +41,17 @@ def _lpac_env(config: Config) -> dict:
     env = os.environ.copy()
     env["LPAC_APDU"] = config.lpac_apdu
     env["LPAC_HTTP"] = config.lpac_http
-    qmi_device = config.lpac_qmi_device or discover_working_qmi_device(config)
+    # Only resolve a QMI device when the QMI backend actually needs one.
+    # discover_working_qmi_device() probes via qmicli, which on the
+    # qmi_wwan_q driver leaks a CID every call (release hangs) -- doing that
+    # under lpac_apdu="at" would defeat the whole point of AT-only mode
+    # (see docs/TROUBLESHOOTING.md). AT device is always resolved: it's the
+    # backend for lpac_apdu="at" and harmless (stateless) otherwise.
+    if config.lpac_apdu == "qmi":
+        qmi_device = config.lpac_qmi_device or discover_working_qmi_device(config)
+        if qmi_device:
+            env["LPAC_APDU_QMI_DEVICE"] = qmi_device
     at_device = config.lpac_at_device or find_responsive_at_port(config)
-    if qmi_device:
-        env["LPAC_APDU_QMI_DEVICE"] = qmi_device
     if at_device:
         env["LPAC_APDU_AT_DEVICE"] = at_device
     return env
@@ -52,7 +59,12 @@ def _lpac_env(config: Config) -> dict:
 
 def _run_lpac(config: Config, args: Sequence[str], *, input_text: Optional[str] = None) -> CommandResult:
     with device_lock(lock_key_for_config(config), timeout=_LPAC_LOCK_TIMEOUT):
-        return run_command([config.lpac_path, *args], input_text=input_text, timeout=180, env=_lpac_env(config))
+        return _run_lpac_unlocked(config, args, input_text=input_text)
+
+
+def _run_lpac_unlocked(config: Config, args: Sequence[str], *, input_text: Optional[str] = None) -> CommandResult:
+    """Run LPAC while the caller owns the device transaction lock."""
+    return run_command([config.lpac_path, *args], input_text=input_text, timeout=180, env=_lpac_env(config))
 
 
 def _run_lpac_streaming(
@@ -69,50 +81,65 @@ def _run_lpac_streaming(
     lets a caller show real-time progress for long-running operations like
     profile download. stderr is merged into stdout to avoid a two-pipe
     deadlock; lpac's actual errors show up as JSON lines on stdout anyway."""
-    full_args = [config.lpac_path, *args]
     with device_lock(lock_key_for_config(config), timeout=_LPAC_LOCK_TIMEOUT):
-        try:
-            proc = subprocess.Popen(
-                full_args,
-                stdin=subprocess.PIPE if input_text is not None else None,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                env=_lpac_env(config),
-            )
-        except FileNotFoundError as exc:
-            return CommandResult(args=full_args, returncode=127, stdout="", stderr=str(exc))
+        return _run_lpac_streaming_unlocked(config, args, input_text=input_text, on_line=on_line, timeout=timeout)
 
-        if input_text is not None:
-            proc.stdin.write(input_text)
-            proc.stdin.close()
 
-        lines = []
-        for line in proc.stdout:
-            line = line.rstrip("\n")
-            lines.append(line)
-            if on_line:
-                on_line(line)
-
-        try:
-            proc.wait(timeout=timeout)
-            timed_out = False
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-            timed_out = True
-
-        return CommandResult(
-            args=full_args,
-            returncode=proc.returncode if not timed_out else 124,
-            stdout="\n".join(lines) + ("\n" if lines else ""),
-            stderr="",
-            timed_out=timed_out,
+def _run_lpac_streaming_unlocked(
+    config: Config,
+    args: Sequence[str],
+    *,
+    input_text: Optional[str] = None,
+    on_line: Optional[Callable[[str], None]] = None,
+    timeout: int = 180,
+) -> CommandResult:
+    full_args = [config.lpac_path, *args]
+    try:
+        proc = subprocess.Popen(
+            full_args,
+            stdin=subprocess.PIPE if input_text is not None else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=_lpac_env(config),
         )
+    except FileNotFoundError as exc:
+        return CommandResult(args=full_args, returncode=127, stdout="", stderr=str(exc))
+
+    if input_text is not None:
+        proc.stdin.write(input_text)
+        proc.stdin.close()
+
+    lines = []
+    for line in proc.stdout:
+        line = line.rstrip("\n")
+        lines.append(line)
+        if on_line:
+            on_line(line)
+
+    try:
+        proc.wait(timeout=timeout)
+        timed_out = False
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        timed_out = True
+
+    return CommandResult(
+        args=full_args,
+        returncode=proc.returncode if not timed_out else 124,
+        stdout="\n".join(lines) + ("\n" if lines else ""),
+        stderr="",
+        timed_out=timed_out,
+    )
 
 
 def _lpac(config: Config, args: Sequence[str], *, input_text: Optional[str] = None) -> dict:
     return _run_lpac(config, args, input_text=input_text).to_dict(redact=True)
+
+
+def _lpac_unlocked(config: Config, args: Sequence[str], *, input_text: Optional[str] = None) -> dict:
+    return _run_lpac_unlocked(config, args, input_text=input_text).to_dict(redact=True)
 
 
 def _iter_lpac_json_objects(stdout: str):
@@ -213,6 +240,12 @@ def _process_notifications_if_enabled(config: Config) -> Optional[dict]:
     return _lpac(config, _lpac_args(config, "notifications"))
 
 
+def _process_notifications_unlocked(config: Config) -> Optional[dict]:
+    if not config.auto_process_notifications:
+        return None
+    return _lpac_unlocked(config, _lpac_args(config, "notifications"))
+
+
 def esim_info(config: Optional[Config] = None, *, reveal: bool = False) -> dict:
     config = config or Config()
     result = _run_lpac(config, _lpac_args(config, "info"))
@@ -248,42 +281,93 @@ def _list_profiles_raw(config: Config) -> Optional[list]:
     return [item for item in data if isinstance(item, dict)]
 
 
+def _list_profiles_raw_unlocked(config: Config) -> Optional[list]:
+    result = _run_lpac_unlocked(config, _lpac_args(config, "list"))
+    data, fallback = _structured_or_fallback(result, list)
+    if fallback is not None:
+        return None
+    return [item for item in data if isinstance(item, dict)]
+
+
+def _enable_profile_with_compatibility(config: Config, profile: dict) -> tuple[dict, list]:
+    """Enable a profile using the interoperable LPAC identifier variants.
+
+    Some removable eUICCs reject one ES10c encoding with the unhelpful
+    ``unknown`` response while accepting another. LPAC documents ICCID/AID
+    identifiers and refresh flags 1/0 as the compatibility matrix.
+    """
+    iccid = profile["iccid"]
+    aid = profile.get("isdpAid")
+    attempts = [(iccid, None, "iccid")]
+    if aid:
+        attempts.append((aid, None, "aid"))
+    attempts.append((iccid, "0", "iccid_refresh_0"))
+    if aid:
+        attempts.append((aid, "0", "aid_refresh_0"))
+
+    results = []
+    for identifier, refresh_flag, method in attempts:
+        args = list(_lpac_args(config, "enable", iccid=identifier))
+        if refresh_flag is not None:
+            args.append(refresh_flag)
+        result = _lpac(config, args)
+        results.append({"method": method, "result": result})
+        if result.get("ok"):
+            return result, results
+
+        # A non-generic error (for example a malformed/unknown profile) is
+        # actionable and must not be hidden behind alternative encodings.
+        stdout = result.get("stdout", "")
+        if '"message":"es10c_enable_profile"' not in stdout or '"data":"unknown"' not in stdout:
+            break
+
+    return results[-1]["result"], results
+
+
 def esim_switch(iccid: str, config: Optional[Config] = None, *, confirm: bool = False) -> dict:
-    """Disable whichever Profile is currently enabled (if different from
-    `iccid`), then enable `iccid`. Saves the caller from having to look up
-    the currently active ICCID themselves before switching."""
+    """Enable a target Profile and verify the eUICC-selected active Profile.
+
+    The ES10c enable operation owns the profile transition. Explicitly
+    disabling the current profile first is not portable: some eUICCs reject
+    disabling the active profile with a generic ``unknown`` error, while
+    accepting a direct enable of the target and performing the transition
+    atomically.
+    """
     require_confirm(confirm, "eSIM switch")
     _ensure_vohive_not_active()
     config = config or Config()
 
-    profiles = _list_profiles_raw(config)
-    if profiles is None:
-        return {"ok": False, "error": "could not read current profile list"}
+    # The list/enable/notify/verify sequence is one eUICC transaction.
+    with device_lock(lock_key_for_config(config), timeout=_LPAC_LOCK_TIMEOUT):
+        profiles = _list_profiles_raw(config)
+        if profiles is None:
+            return {"ok": False, "error": "could not read current profile list"}
 
-    target = next((p for p in profiles if p.get("iccid") == iccid), None)
-    if target is None:
-        return {"ok": False, "error": f"iccid {mask_identifier(iccid)} not found on this eUICC"}
+        target = next((p for p in profiles if p.get("iccid") == iccid), None)
+        if target is None:
+            return {"ok": False, "error": f"iccid {mask_identifier(iccid)} not found on this eUICC"}
 
-    if target.get("profileState") == "enabled":
-        return {"ok": True, "disabled": None, "enabled": mask_identifier(iccid), "note": "already enabled"}
+        if target.get("profileState") == "enabled":
+            return {"ok": True, "disabled": None, "enabled": mask_identifier(iccid), "note": "already enabled", "verified": True}
 
-    currently_enabled = [p for p in profiles if p.get("profileState") == "enabled" and p.get("iccid") != iccid]
+        enable_result, enable_attempts = _enable_profile_with_compatibility(config, target)
+        notification_result = _process_notifications_if_enabled(config) if enable_result.get("ok") else None
+        verified_profiles = _list_profiles_raw(config) if enable_result.get("ok") else None
+        verified = any(p.get("iccid") == iccid and p.get("profileState") == "enabled" for p in (verified_profiles or []))
+        previous = next((p for p in profiles if p.get("profileState") == "enabled"), None)
+        transitioned = bool(enable_result.get("ok")) and verified
 
-    for p in currently_enabled:
-        disable_result = _lpac(config, _lpac_args(config, "disable", iccid=p["iccid"]))
-        if not disable_result.get("ok"):
-            return {"ok": False, "error": "failed to disable currently active profile", "disable_result": disable_result}
-
-    enable_result = _lpac(config, _lpac_args(config, "enable", iccid=iccid))
-    notification_result = _process_notifications_if_enabled(config)
-
-    return {
-        "ok": bool(enable_result.get("ok")),
-        "disabled": mask_identifier(currently_enabled[0]["iccid"]) if currently_enabled else None,
-        "enabled": mask_identifier(iccid) if enable_result.get("ok") else None,
-        "notification_result": notification_result,
-        "enable_result": enable_result,
-    }
+        return {
+            "ok": transitioned,
+            "disabled": mask_identifier(previous["iccid"]) if transitioned and previous and previous.get("iccid") != iccid else None,
+            "previously_enabled": mask_identifier(previous["iccid"]) if previous else None,
+            "enabled": mask_identifier(iccid) if enable_result.get("ok") else None,
+            "verified": verified,
+            "state_unchanged": not transitioned,
+            "notification_result": notification_result,
+            "enable_result": enable_result,
+            "enable_attempts": enable_attempts,
+        }
 
 
 def esim_download(
@@ -297,11 +381,12 @@ def esim_download(
     _ensure_vohive_not_active()
     config = config or Config()
     args = _lpac_args(config, "download", activation_code=activation_code)
-    if on_progress:
-        result = _run_lpac_streaming(config, args, on_line=on_progress).to_dict(redact=True)
-    else:
-        result = _lpac(config, args)
-    result["notification_result"] = _process_notifications_if_enabled(config)
+    with device_lock(lock_key_for_config(config), timeout=_LPAC_LOCK_TIMEOUT):
+        if on_progress:
+            result = _run_lpac_streaming(config, args, on_line=on_progress).to_dict(redact=True)
+        else:
+            result = _lpac(config, args)
+        result["notification_result"] = _process_notifications_if_enabled(config)
     result["activation_code"] = "REDACTED"
     return result
 
@@ -310,8 +395,9 @@ def esim_enable(iccid: str, config: Optional[Config] = None, *, confirm: bool = 
     require_confirm(confirm, "eSIM enable")
     _ensure_vohive_not_active()
     config = config or Config()
-    result = _lpac(config, _lpac_args(config, "enable", iccid=iccid))
-    result["notification_result"] = _process_notifications_if_enabled(config)
+    with device_lock(lock_key_for_config(config), timeout=_LPAC_LOCK_TIMEOUT):
+        result = _lpac(config, _lpac_args(config, "enable", iccid=iccid))
+        result["notification_result"] = _process_notifications_if_enabled(config)
     return result
 
 
@@ -319,8 +405,9 @@ def esim_disable(iccid: str, config: Optional[Config] = None, *, confirm: bool =
     require_confirm(confirm, "eSIM disable")
     _ensure_vohive_not_active()
     config = config or Config()
-    result = _lpac(config, _lpac_args(config, "disable", iccid=iccid))
-    result["notification_result"] = _process_notifications_if_enabled(config)
+    with device_lock(lock_key_for_config(config), timeout=_LPAC_LOCK_TIMEOUT):
+        result = _lpac(config, _lpac_args(config, "disable", iccid=iccid))
+        result["notification_result"] = _process_notifications_if_enabled(config)
     return result
 
 
@@ -330,6 +417,7 @@ def esim_delete(iccid: str, config: Optional[Config] = None, *, confirm: bool = 
         raise SafetyError("eSIM delete requires --force in addition to --confirm")
     _ensure_vohive_not_active()
     config = config or Config()
-    result = _lpac(config, _lpac_args(config, "delete", iccid=iccid))
-    result["notification_result"] = _process_notifications_if_enabled(config)
+    with device_lock(lock_key_for_config(config), timeout=_LPAC_LOCK_TIMEOUT):
+        result = _lpac(config, _lpac_args(config, "delete", iccid=iccid))
+        result["notification_result"] = _process_notifications_if_enabled(config)
     return result

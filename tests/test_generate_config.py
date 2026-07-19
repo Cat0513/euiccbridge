@@ -28,7 +28,25 @@ class GenerateConfigTests(unittest.TestCase):
             config = json.load(fh)
         self.assertEqual(config["sms_allowed_numbers"], [])
         self.assertEqual(config["sms_daily_limit"], 5)
+        self.assertEqual(config["lpac_apdu"], "qmi")
+        self.assertTrue(config["qmi_status_enabled"])
         self.assertFalse(result["notify_enabled"])
+
+    def test_qmi_off_enables_at_only_mode(self):
+        with patch.dict(os.environ, {"EUICCBRIDGE_QMI": "off"}, clear=True):
+            generate_config.generate(self.tmpdir)
+        with open(self._config_path("config.json")) as fh:
+            config = json.load(fh)
+        self.assertEqual(config["lpac_apdu"], "at")
+        self.assertFalse(config["qmi_status_enabled"])
+
+    def test_explicit_lpac_apdu_overrides_qmi_default(self):
+        with patch.dict(os.environ, {"EUICCBRIDGE_QMI": "off", "EUICCBRIDGE_LPAC_APDU": "qmi"}, clear=True):
+            generate_config.generate(self.tmpdir)
+        with open(self._config_path("config.json")) as fh:
+            config = json.load(fh)
+        self.assertEqual(config["lpac_apdu"], "qmi")  # explicit override
+        self.assertFalse(config["qmi_status_enabled"])  # but status still off
 
     def test_parses_comma_separated_allowlist(self):
         env = {"EUICCBRIDGE_SMS_ALLOWED_NUMBERS": " 10086, 10010 ,, 95588 "}

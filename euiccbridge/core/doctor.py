@@ -37,6 +37,10 @@ def _check_at_port(config: Config) -> dict:
 
 
 def _check_qmi(config: Config) -> dict:
+    if not config.qmi_status_enabled:
+        # AT-only mode: don't probe QMI at all (the probe itself leaks a CID
+        # on the driver this mode exists to avoid -- see TROUBLESHOOTING.md).
+        return _check("qmi_device", "pass", "skipped: qmi disabled (AT-only mode)")
     devices = discover_qmi_devices()
     if not devices:
         return _check("qmi_device", "fail", "no /dev/cdc-wdm* devices found", "check USB passthrough / QMI kernel driver")

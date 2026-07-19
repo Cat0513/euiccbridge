@@ -30,6 +30,10 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    ports:
+      # Auth-gated (Bearer token) even when published -- see EUICCBRIDGE_API_KEY
+      # in .env.example. Not started at all if that key is unset.
+      - "${EUICCBRIDGE_WEB_PORT:-8000}:8000"
     devices:
       # BEGIN device-passthrough (managed by scripts/detect-devices.sh -- do not hand-edit, regenerate instead)
       - /dev/ttyUSB0:/dev/ttyUSB0
@@ -54,3 +58,34 @@ services:
       - ./scripts/docker-entrypoint.sh:/usr/local/bin/docker-entrypoint.sh:ro
     environment:
       - EUICCBRIDGE_CONFIG=/opt/euiccbridge/config.json
+
+  # Static WebUI, zero device access, talks to the euiccbridge service
+  # above only over HTTP (see webui/nginx.conf) -- never mounts /dev/*,
+  # never touches hardware directly. Individual file bind mounts (not a
+  # custom image) so editing them + restarting is enough, no rebuild.
+  webui:
+    image: nginx:alpine
+    container_name: euiccbridge-webui
+    restart: unless-stopped
+    depends_on:
+      - euiccbridge
+    ports:
+      - "${EUICCBRIDGE_WEBUI_PORT:-8080}:80"
+    volumes:
+      - ./webui/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./webui/index.html:/usr/share/nginx/html/index.html:ro
+      - ./webui/app.js:/usr/share/nginx/html/app.js:ro
+      - ./webui/style.css:/usr/share/nginx/html/style.css:ro
+
+# Pin a fixed bridge interface name (default: a random br-<hash> that
+# changes every time the network is recreated). On hosts with a manually
+# managed firewall -- OpenWrt especially, where published ports still need
+# the LAN->docker forward explicitly allowed -- a stable name means the
+# firewall rule targeting this bridge survives rebuilds/recreations instead
+# of silently breaking when the hash changes. Keep it <=15 chars (Linux
+# IFNAMSIZ). See README Docker Deployment / TROUBLESHOOTING.md.
+networks:
+  default:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-euiccbridge

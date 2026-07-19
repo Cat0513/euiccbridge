@@ -9,8 +9,8 @@ AI agent at.
 - **Diagnostics**: registration, APN/PDP, interface, and connectivity checks,
   plus a `doctor` command for environment pre-flight checks
 - **Safety by default**: confirmations, redaction, allowlists, audit logging
-- **One core library, three fronts**: CLI today, MCP server for AI tooling,
-  Web API planned — all calling the same code, not shelling out to each other
+- **One core library, three fronts**: CLI, MCP server for AI tooling, and a
+  Web API + WebUI — all calling the same code, not shelling out to each other
 
 Built on top of proven lower-level tools (`lpac`, `libqmi/qmicli`, standard
 Linux networking and AT commands) rather than reimplementing GSMA RSP, QMI,
@@ -21,8 +21,7 @@ or AT protocol stacks from scratch.
 - Keep eSIM activation codes, Profile operations, SMS, and SIM identifiers under
   local, auditable control.
 - Use a Linux VM or small Linux host as the hardware controller.
-- Expose one shared core library through CLI first, then MCP, then optional Web
-  API/WebUI.
+- Expose one shared core library through CLI, MCP, and a Web API/WebUI.
 - Make every dangerous operation explicit, confirmed, logged safely, and
   reversible where possible.
 
@@ -42,11 +41,18 @@ or AT protocol stacks from scratch.
 euiccbridge core library
   |-- CLI          first deliverable, machine-readable JSON
   |-- MCP server   AI/tooling entrypoint, same core library
-  `-- Web API      later layer, same core library
+  `-- Web API       euiccbridge/web_api.py, same core library, in-process
+        `-- WebUI   separate container, no device access, HTTP only
 ```
 
 The CLI is an entrypoint, not the business logic layer. Web API and MCP call
 the same Python core library directly rather than shelling out to the CLI.
+The Web API (FastAPI, optional `[web]` extra) runs inside the same container
+as the CLI/sync loops -- one process sees every attached device, exactly
+like the CLI's `--device` selector. The WebUI is a *separate* container:
+static files only, zero device access, talking to the Web API purely over
+HTTP through an nginx reverse proxy (see Docker Deployment below) -- keeping
+the most network-exposed component as far from the hardware as possible.
 
 Core modules:
 
@@ -100,7 +106,7 @@ concerns.
 - Radio state: operator, PLMN, registration state, signal, LTE band, APN, PDP,
   interface IP.
 - eSIM management: EID, Profile list, download, enable, disable, delete,
-  switch (one-step disable-current + enable-target).
+  switch (eUICC-managed enable-target with final state verification).
 - SMS: sync/list/send, allowlist, daily limit, safe audit, incremental
   (`--since-id`) reads for downstream consumers.
 - Data diagnosis: distinguish no registration, empty APN, inactive PDP, no
@@ -225,8 +231,12 @@ management, generic VoWiFi calling/SMS.
   network conditions outside this project's control (see
   `docs/TROUBLESHOOTING.md`).
 - v1.1: scheduled keepalive SMS with allowlist, limits, retries, and reports.
-- v1.2: local Web API backed by the same core library.
-- v1.3: lightweight WebUI for status, eSIM, SMS, and diagnostics.
+- v1.2: local Web API backed by the same core library — **complete**
+  (`euiccbridge/web_api.py`, FastAPI, `[web]` extra, API-key auth, wired
+  into the Docker entrypoint/compose).
+- v1.3: lightweight WebUI for status, eSIM, SMS, and diagnostics —
+  **complete** (`webui/`, static HTML/JS, no build step, separate
+  no-device-access container behind an nginx reverse proxy).
 - v1.x: self-use single-card SOCKS5/HTTP proxy bound to whichever cellular
   interface is currently active (explicitly not the multi-tenant/pool
   feature described in Non-Goals).
@@ -416,11 +426,52 @@ systemd. Set `EUICCBRIDGE_DEVICES` (space-separated labels, in `.env`)
 only to override auto-discovery, e.g. to run a subset. One-off commands go
 through `docker compose exec` as shown above, not through the entrypoint.
 
+### Web API and WebUI
+
+Set `EUICCBRIDGE_API_KEY` in `.env` (`openssl rand -hex 32`) to enable the
+Web API -- left empty, it doesn't start at all (same as before this
+existed). Both containers come up with `docker compose up -d`:
+
+- Web API: `http://<host>:${EUICCBRIDGE_WEB_PORT:-8000}/api/...`, every
+  endpoint except `/api/health` requires `Authorization: Bearer
+  <EUICCBRIDGE_API_KEY>`.
+  ```bash
+  curl -H "Authorization: Bearer $EUICCBRIDGE_API_KEY" \
+    "http://<host>:8000/api/device/status?device=1-1"
+  ```
+- WebUI: `http://<host>:${EUICCBRIDGE_WEBUI_PORT:-8080}/` -- a static
+  page (no build step, no CDN) served by a separate `nginx:alpine`
+  container with **no device access at all**; it only talks to the Web
+  API over HTTP through an nginx reverse proxy. First load prompts for
+  the API key and stores it in the browser (`localStorage`).
+
+Notes:
+- `esim_download` is a synchronous endpoint and a real profile download
+  can take several minutes -- the WebUI's nginx proxy is configured with a
+  600s read timeout for this (`webui/nginx.conf`); a script hitting the
+  API directly should set its own timeout accordingly.
+- The SMS allowlist can be edited from the WebUI/API, but those edits only
+  last until the container restarts -- `scripts/generate-config.py`
+  regenerates `config.json` from `EUICCBRIDGE_SMS_ALLOWED_NUMBERS` in
+  `.env` on every start. Edit `.env` for a change to survive a restart.
+- `euiccbridge/web_api.py` is baked into the image at build time (unlike
+  the bind-mounted entrypoint script) -- iterating on it requires
+  `docker compose build`, not just a restart.
+- `scripts/package-deploy.sh` includes `webui/` and the `[web]` extra's
+  dependencies are always installed in the image; nothing extra to do to
+  ship both fronts together.
+
 ## Troubleshooting
 
 See `docs/TROUBLESHOOTING.md` for real-hardware failure modes and fixes
 (corrupted AT-port device nodes, QMI raw-ip mode, DNS injection affecting
 specific domains on some networks).
+
+For the x86_64 OpenWrt host used in this project, see the
+[reinstall and recovery runbook](docs/OPENWRT_REINSTALL_RUNBOOK.md) and the
+[recorded firmware build baseline](openwrt/README.md). They document the
+firmware artifact, recovery boundaries, Compose deployment, modem checks, and
+the OpenClash quarantine procedure.
 
 ## License
 

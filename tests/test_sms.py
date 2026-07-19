@@ -1,4 +1,5 @@
 import dataclasses
+import fcntl
 import os
 import tempfile
 import threading
@@ -219,6 +220,21 @@ class SmsSyncConcurrencyTests(unittest.TestCase):
         # command starts -- only possible if they ran concurrently, i.e.
         # different devices did NOT contend for the same lock.
         self.assertIn(("thread-B", "start"), order)
+
+    def test_background_sync_skips_busy_device_for_retry(self):
+        config = Config(sms_db_path=os.path.join(self.tmpdir, "busy.db"), device_label="dev-x")
+        from euiccbridge.core.device_lock import _lock_path
+
+        path = _lock_path("dev-x")
+        holder_fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(holder_fd, fcntl.LOCK_EX)
+        try:
+            result = sms_sync(config, skip_if_busy=True)
+        finally:
+            fcntl.flock(holder_fd, fcntl.LOCK_UN)
+            os.close(holder_fd)
+
+        self.assertEqual(result, {"ok": True, "skipped": True, "reason": "device_busy", "retryable": True})
 
 
 class ListSmsTests(unittest.TestCase):

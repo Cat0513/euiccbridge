@@ -4,8 +4,21 @@ import unittest
 from unittest.mock import patch
 
 from euiccbridge.core.config import Config
-from euiccbridge.core.doctor import run_doctor
+from euiccbridge.core.doctor import _check_qmi, run_doctor
 from euiccbridge.core.runner import CommandResult
+
+
+class CheckQmiAtOnlyModeTests(unittest.TestCase):
+    @patch("euiccbridge.core.doctor.discover_working_qmi_device")
+    @patch("euiccbridge.core.doctor.discover_qmi_devices")
+    def test_qmi_check_skipped_without_probing_when_disabled(self, mock_discover, mock_working):
+        # AT-only mode: the check must pass without probing QMI at all (the
+        # probe leaks a CID on the driver this mode avoids).
+        result = _check_qmi(Config(qmi_status_enabled=False))
+        self.assertEqual(result["status"], "pass")
+        self.assertIn("AT-only", result["detail"])
+        mock_discover.assert_not_called()
+        mock_working.assert_not_called()
 
 # doctor's hardware-touching checks take a per-device lock; point it at a
 # writable tmpdir instead of /var/lib/euiccbridge/locks (root-owned in

@@ -35,7 +35,10 @@ WORKDIR /app
 COPY pyproject.toml ./
 COPY euiccbridge ./euiccbridge
 COPY scripts/sms_notify.py scripts/sms_email_notify.py scripts/generate-config.py ./scripts/
-RUN pip install --no-cache-dir . && mkdir -p /opt/euiccbridge
+# [web] extra installs the web API (FastAPI + uvicorn) -- gated at runtime
+# on EUICCBRIDGE_API_KEY being set (see docker-entrypoint.sh), not on
+# whether this extra is installed, so it's always baked in for simplicity.
+RUN pip install --no-cache-dir '.[web]' && mkdir -p /opt/euiccbridge
 
 # Baked in as a sane default so the image is self-contained (e.g. `docker
 # run` without compose), but compose.yaml bind-mounts the host copy over

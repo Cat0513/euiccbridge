@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>EuiccBridge</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+<div id="key-modal" class="modal hidden">
+  <div class="modal-box">
+    <h2>EuiccBridge API Key</h2>
+    <p>Enter the key configured as <code>EUICCBRIDGE_API_KEY</code> in <code>.env</code>.</p>
+    <input id="key-input" type="password" placeholder="API key" autocomplete="off" />
+    <button id="key-submit">Save</button>
+  </div>
+</div>
+
+<header>
+  <h1>EuiccBridge</h1>
+  <select id="device-select"><option value="">(auto)</option></select>
+</header>
+
+<nav>
+  <a id="nav-status" href="#status" class="active">Status</a>
+  <a id="nav-sms" href="#sms">SMS</a>
+  <a id="nav-esim" href="#esim">eSIM</a>
+  <a id="nav-diagnostics" href="#diagnostics">Diagnostics</a>
+</nav>
+
+<main>
+
+  <section id="tab-status">
+    <h2>Device Status</h2>
+    <div class="row">
+      <button id="status-refresh-btn">Refresh</button>
+    </div>
+    <div id="status-content">Loading...</div>
+  </section>
+
+  <section id="tab-sms" class="hidden">
+    <h2>SMS</h2>
+    <div class="row">
+      <label><input type="checkbox" id="sms-reveal" /> Reveal numbers/text</label>
+      <button id="sms-refresh-btn">Refresh</button>
+    </div>
+    <div id="sms-list">Loading...</div>
+
+    <h3>Send</h3>
+    <div class="form-row">
+      <input id="sms-to" type="text" placeholder="Recipient number" />
+    </div>
+    <div class="form-row">
+      <textarea id="sms-text" placeholder="Message text"></textarea>
+    </div>
+    <div class="form-row">
+      <label><input type="checkbox" id="sms-confirm" /> confirm</label>
+      <button id="sms-send-btn">Send</button>
+    </div>
+    <div id="sms-send-result" class="result"></div>
+
+    <h3>Allowlist</h3>
+    <div id="allowlist-content">Loading...</div>
+    <div class="form-row">
+      <input id="allowlist-input" type="text" placeholder="Number to allow" />
+      <button id="allowlist-add-btn">Add</button>
+    </div>
+    <p class="note">Allowlist changes here last until the container restarts -- make them permanent by editing
+      <code>EUICCBRIDGE_SMS_ALLOWED_NUMBERS</code> in <code>.env</code>.</p>
+  </section>
+
+  <section id="tab-esim" class="hidden">
+    <h2>eSIM</h2>
+    <div class="row">
+      <label><input type="checkbox" id="esim-reveal" /> Reveal EID/ICCID</label>
+    </div>
+    <div id="esim-info">Loading...</div>
+    <h3>Profiles</h3>
+    <div id="esim-profiles">Loading...</div>
+
+    <h3>Download Profile</h3>
+    <div class="form-row">
+      <input id="esim-activation-code" type="text" placeholder="LPA:1$..." />
+      <button id="esim-download-btn">Download</button>
+    </div>
+    <p class="note">Downloads are synchronous and can take several minutes.</p>
+    <div id="esim-download-result" class="result"></div>
+  </section>
+
+  <section id="tab-diagnostics" class="hidden">
+    <h2>Diagnostics</h2>
+    <div class="form-row">
+      <button id="doctor-btn">Run doctor</button>
+    </div>
+    <pre id="doctor-result" class="result"></pre>
+
+    <div class="form-row">
+      <input id="diagnose-apn" type="text" placeholder="APN (optional)" />
+      <button id="diagnose-btn">Diagnose data connection</button>
+    </div>
+    <pre id="diagnose-result" class="result"></pre>
+
+    <div class="form-row">
+      <input id="connectivity-interface" type="text" placeholder="Interface (e.g. wwan0)" />
+      <button id="connectivity-btn">Test connectivity</button>
+    </div>
+    <pre id="connectivity-result" class="result"></pre>
+  </section>
+
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>

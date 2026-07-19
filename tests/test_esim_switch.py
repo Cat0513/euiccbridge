@@ -31,20 +31,18 @@ class EsimSwitchTests(unittest.TestCase):
 
     @patch("euiccbridge.core.esim._ensure_vohive_not_active")
     @patch("euiccbridge.core.esim._run_lpac")
-    def test_switch_disables_current_and_enables_target(self, mock_run_lpac, _mock_vohive):
+    def test_switch_enables_target_and_verifies_transition(self, mock_run_lpac, _mock_vohive):
         mock_run_lpac.side_effect = [
             _ok(_list_stdout([GIFFGAFF, TRAVEL])),  # list
-            _ok('{"type":"lpa","payload":{"code":0,"message":"success","data":null}}\n'),  # disable giffgaff
             _ok('{"type":"lpa","payload":{"code":0,"message":"success","data":null}}\n'),  # enable travel
+            _ok(_list_stdout([dict(GIFFGAFF, profileState="disabled"), dict(TRAVEL, profileState="enabled")])),  # verify
         ]
         result = esim_switch(TRAVEL["iccid"], self.config, confirm=True)
         self.assertTrue(result["ok"])
         self.assertEqual(result["disabled"], "***************2222")
         self.assertEqual(result["enabled"], "***************1111")
 
-        disable_call_args = mock_run_lpac.call_args_list[1].args[1]
-        self.assertEqual(list(disable_call_args), ["profile", "disable", GIFFGAFF["iccid"]])
-        enable_call_args = mock_run_lpac.call_args_list[2].args[1]
+        enable_call_args = mock_run_lpac.call_args_list[1].args[1]
         self.assertEqual(list(enable_call_args), ["profile", "enable", TRAVEL["iccid"]])
 
     @patch("euiccbridge.core.esim._ensure_vohive_not_active")
@@ -68,16 +66,40 @@ class EsimSwitchTests(unittest.TestCase):
 
     @patch("euiccbridge.core.esim._ensure_vohive_not_active")
     @patch("euiccbridge.core.esim._run_lpac")
-    def test_switch_stops_if_disable_fails(self, mock_run_lpac, _mock_vohive):
+    def test_switch_stops_if_enable_fails(self, mock_run_lpac, _mock_vohive):
         mock_run_lpac.side_effect = [
             _ok(_list_stdout([GIFFGAFF, TRAVEL])),  # list
-            CommandResult(args=["lpac"], returncode=1, stdout="", stderr="disable failed"),  # disable fails
+            CommandResult(args=["lpac"], returncode=1, stdout="", stderr="enable failed"),  # enable fails
         ]
         result = esim_switch(TRAVEL["iccid"], self.config, confirm=True)
         self.assertFalse(result["ok"])
-        self.assertIn("failed to disable", result["error"])
-        # only two calls happened: list + the failed disable, never got to enable
+        # only two calls happened: list + the failed enable, no verification
         self.assertEqual(mock_run_lpac.call_count, 2)
+
+    @patch("euiccbridge.core.esim._ensure_vohive_not_active")
+    @patch("euiccbridge.core.esim._run_lpac")
+    def test_switch_retries_unknown_enable_with_isdp_aid(self, mock_run_lpac, _mock_vohive):
+        target = dict(TRAVEL, isdpAid="a0000005591010ffffffff8900001200")
+        current = dict(GIFFGAFF, isdpAid="a0000005591010ffffffff8900001400")
+        mock_run_lpac.side_effect = [
+            _ok(_list_stdout([current, target])),
+            CommandResult(
+                args=["lpac"],
+                returncode=255,
+                stdout='{"type":"lpa","payload":{"code":-1,"message":"es10c_enable_profile","data":"unknown"}}\n',
+                stderr="",
+            ),
+            _ok('{"type":"lpa","payload":{"code":0,"message":"success","data":null}}\n'),
+            _ok(_list_stdout([dict(current, profileState="disabled"), dict(target, profileState="enabled")])),
+        ]
+
+        result = esim_switch(target["iccid"], self.config, confirm=True)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["enable_attempts"][0]["method"], "iccid")
+        self.assertEqual(result["enable_attempts"][1]["method"], "aid")
+        aid_enable_args = mock_run_lpac.call_args_list[2].args[1]
+        self.assertEqual(list(aid_enable_args), ["profile", "enable", target["isdpAid"]])
 
     @patch("euiccbridge.core.esim._ensure_vohive_not_active")
     @patch("euiccbridge.core.esim._run_lpac")
@@ -94,12 +116,13 @@ class EsimSwitchTests(unittest.TestCase):
         mock_run_lpac.side_effect = [
             _ok(_list_stdout(both_disabled)),
             _ok('{"type":"lpa","payload":{"code":0,"message":"success","data":null}}\n'),  # enable travel, no disable needed
+            _ok(_list_stdout([dict(GIFFGAFF, profileState="disabled"), dict(TRAVEL, profileState="enabled")])),  # verify
         ]
         result = esim_switch(TRAVEL["iccid"], self.config, confirm=True)
         self.assertTrue(result["ok"])
         self.assertIsNone(result["disabled"])
         self.assertEqual(result["enabled"], "***************1111")
-        self.assertEqual(mock_run_lpac.call_count, 2)  # list + enable, no disable call
+        self.assertEqual(mock_run_lpac.call_count, 3)  # list + enable + verification, no disable call
 
 
 if __name__ == "__main__":
