@@ -43,8 +43,11 @@
     <h2>SMS</h2>
     <div class="row">
       <label><input type="checkbox" id="sms-reveal" /> Reveal numbers/text</label>
-      <button id="sms-refresh-btn">Refresh</button>
+      <button id="sms-refresh-btn" title="Reload from local DB only; does not touch the modem">Refresh (DB)</button>
+      <button id="sms-sync-btn" title="Pull new messages from the modem into the local DB, then reload">Sync from modem</button>
     </div>
+    <p class="note">Opening this tab only reads the local SQLite store. Background SMS sync still runs in the container; use <b>Sync from modem</b> for an on-demand pull.</p>
+    <div id="sms-sync-status" class="result"></div>
     <div id="sms-list">Loading...</div>
 
     <h3>Send</h3>

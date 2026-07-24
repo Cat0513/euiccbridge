@@ -132,10 +132,12 @@ class ReadEndpointWiringTests(WebApiTestCase):
             self.client.get("/api/sms?sync=false&device=2-1.2.3", headers=self.auth)
         self.mock_resolve.assert_not_called()
 
-    def test_list_sms_since_id_defaults_to_none(self):
+    def test_list_sms_defaults_to_local_store_only(self):
+        # Default sync=false: no hardware resolve, no modem touch.
         with patch("euiccbridge.web_api.list_sms", return_value={"ok": True, "messages": []}) as mock_fn:
             self.client.get("/api/sms", headers=self.auth)
-        mock_fn.assert_called_once_with("resolved-config-sentinel", sync=True, reveal=False, since_id=None)
+        mock_fn.assert_called_once_with("base-config-sentinel", sync=False, reveal=False, since_id=None)
+        self.mock_resolve.assert_not_called()
 
     def test_list_allowlist(self):
         with patch("euiccbridge.web_api.list_sms_allowlist", return_value={"ok": True, "sms_allowed_numbers": []}) as mock_fn:
@@ -161,7 +163,7 @@ class WriteEndpointWiringTests(WebApiTestCase):
     def test_sms_sync(self):
         with patch("euiccbridge.web_api.sms_sync", return_value={"ok": True}) as mock_fn:
             self.client.post("/api/sms/sync", headers=self.auth)
-        mock_fn.assert_called_once_with("resolved-config-sentinel")
+        mock_fn.assert_called_once_with("resolved-config-sentinel", skip_if_busy=True)
 
     def test_esim_enable_forwards_iccid_and_confirm(self):
         with patch("euiccbridge.web_api.esim_enable", return_value={"ok": True}) as mock_fn:

@@ -172,7 +172,9 @@ def create_app(config_path: Optional[str] = None, api_key: Optional[str] = None)
         return esim_delete(body.iccid, _resolved(device), confirm=body.confirm, force=body.force)
 
     @app.get("/api/sms", dependencies=[Depends(require_api_key)])
-    def api_list_sms(device: str = "", sync: bool = True, reveal: bool = False, since_id: Optional[int] = None) -> dict:
+    def api_list_sms(device: str = "", sync: bool = False, reveal: bool = False, since_id: Optional[int] = None) -> dict:
+        # Default is local-store only so list/UI never contending with eSIM on
+        # the modem. Pass sync=true or POST /api/sms/sync for an on-demand pull.
         if not sync:
             # A local-store read must not probe or lock modem hardware.
             config = dataclasses.replace(base_config, device_label=device) if device else base_config
@@ -181,7 +183,8 @@ def create_app(config_path: Optional[str] = None, api_key: Optional[str] = None)
 
     @app.post("/api/sms/sync", dependencies=[Depends(require_api_key)])
     def api_sms_sync(device: str = "") -> dict:
-        return sms_sync(_resolved(device))
+        # skip_if_busy: never block an in-flight eSIM transaction; UI can retry.
+        return sms_sync(_resolved(device), skip_if_busy=True)
 
     @app.post("/api/sms/send", dependencies=[Depends(require_api_key)])
     def api_send_sms(body: SmsSendBody, device: str = "") -> dict:

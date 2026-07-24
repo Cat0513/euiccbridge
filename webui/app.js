@@ -120,6 +120,8 @@ async function renderStatus() {
 }
 
 // ---- SMS tab ----------------------------------------------------
+// Default: read local SQLite only (sync=false). Modem access is explicit
+// via "Sync from modem" so opening the SMS tab never contends with eSIM.
 
 let smsReveal = false;
 let smsSinceId = null;
@@ -129,7 +131,9 @@ async function renderSms() {
   const listEl = document.getElementById("sms-list");
   listEl.textContent = "Loading...";
   try {
-    let path = withDevice("/sms?sync=true");
+    // DB-only: no device lock, no AT/QMI. Background entrypoint sync still
+    // fills the store; this path only displays what is already stored.
+    let path = withDevice("/sms?sync=false");
     path += smsReveal ? "&reveal=true" : "&reveal=false";
     if (smsSinceId != null) path += `&since_id=${smsSinceId}`;
     const { body } = await api(path);
@@ -143,7 +147,7 @@ async function renderSms() {
             }</span><span class="sms-num">${escapeHtml(m.number)}</span><div class="sms-text">${escapeHtml(m.text)}</div></div>`
           )
           .join("")
-      : "<p>No messages.</p>";
+      : "<p>No messages in local store. Click <b>Sync from modem</b> to pull.</p>";
   } catch (err) {
     listEl.textContent = `Error: ${err.message}`;
   }
@@ -152,6 +156,24 @@ async function renderSms() {
 function toggleSmsReveal() {
   smsReveal = document.getElementById("sms-reveal").checked;
   renderSms();
+}
+
+async function syncSmsFromModem() {
+  const statusEl = document.getElementById("sms-sync-status");
+  const btn = document.getElementById("sms-sync-btn");
+  statusEl.textContent = "Syncing from modem...";
+  btn.disabled = true;
+  try {
+    const { body } = await post(withDevice("/sms/sync"), {});
+    statusEl.textContent = body.skipped
+      ? `Skipped: ${body.reason || "device busy"} (retry shortly)`
+      : JSON.stringify(body);
+    await renderSms();
+  } catch (err) {
+    statusEl.textContent = `Sync error: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function sendSms() {
@@ -173,6 +195,7 @@ async function sendSms() {
   if (body.ok) {
     document.getElementById("sms-text").value = "";
     document.getElementById("sms-confirm").checked = false;
+    // Re-read DB only; send already wrote the outbound row if stored.
     renderSms();
   }
 }
@@ -342,6 +365,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("sms-reveal").addEventListener("change", toggleSmsReveal);
   document.getElementById("sms-send-btn").addEventListener("click", sendSms);
   document.getElementById("sms-refresh-btn").addEventListener("click", renderSms);
+  document.getElementById("sms-sync-btn").addEventListener("click", syncSmsFromModem);
   document.getElementById("allowlist-add-btn").addEventListener("click", addAllowlistNumber);
   document.getElementById("esim-reveal").addEventListener("change", toggleEsimReveal);
   document.getElementById("esim-download-btn").addEventListener("click", downloadEsim);
