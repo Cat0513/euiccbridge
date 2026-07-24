@@ -357,6 +357,32 @@ place, except this specific QMI code path still had the gap).
    `ttyUSB*` and only one answers AT, so there the probe is the only way to
    identify the right port -- and AT is stateless (no CID/client to leak).
 
+**If eSIM fails with `open logical channel ... QMI protocol error (3)
+Internal` or UIM `voltage-mismatch`:** the card slot is in a bad power/
+protocol state. This is **not** fixed by only restarting the container.
+Recovery is **manual** (never auto-run by euiccbridge):
+
+```bash
+# CLI (pick the device label from `device list`)
+python3 -m euiccbridge --device 2-1.2.3 modem cfun-reset --confirm --json
+
+# API
+curl -X POST -H "Authorization: Bearer $EUICCBRIDGE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"confirm":true}' \
+  "http://<host>:8000/api/modem/cfun-reset?device=2-1.2.3"
+```
+
+WebUI: Diagnostics → **CFUN radio reset**, or the recovery button shown on
+eSIM errors that include a `recovery.suggested: cfun_reset` field. Soft
+reset drops cellular briefly on that modem. If CFUN does not clear it,
+physically unplug/replug USB.
+
+**Hardware access is serialized per device (P3):** interactive eSIM and
+background `sms sync --skip-if-busy` share a per-device job gate plus
+cross-process flock, so SMS ticks skip while eSIM/CFUN holds the device
+instead of racing AT/QMI.
+
 **If a modem's QMI is already wedged** (CID pool exhausted from before this
 fix, or from a crashed host `ModemManager` that grabbed the channel), no
 software reset recovers it -- not a container restart, not `AT+CFUN=1,1`,

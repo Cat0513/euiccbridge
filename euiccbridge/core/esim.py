@@ -7,8 +7,10 @@ from typing import Any, Callable, Optional, Sequence
 
 from .config import Config
 from .device import find_responsive_at_port
+from .device_jobs import run_for_config
 from .device_lock import device_lock, lock_key_for_config
 from .qmi import discover_working_qmi_device
+from .recovery import annotate_if_failed
 from .runner import CommandResult, run_command
 from .security import SafetyError, audit_event, mask_identifier, require_confirm
 
@@ -248,26 +250,38 @@ def _process_notifications_unlocked(config: Config) -> Optional[dict]:
 
 def esim_info(config: Optional[Config] = None, *, reveal: bool = False) -> dict:
     config = config or Config()
-    result = _run_lpac(config, _lpac_args(config, "info"))
-    data, fallback = _structured_or_fallback(result, dict)
-    if fallback is not None:
-        return fallback
-    if reveal:
-        audit_event("esim.info", "revealed", {}, config.audit_path)
-    parsed = _parse_chip_info(data, reveal=reveal)
-    parsed["ok"] = True
-    return parsed
+
+    def _body() -> dict:
+        result = _run_lpac(config, _lpac_args(config, "info"))
+        data, fallback = _structured_or_fallback(result, dict)
+        if fallback is not None:
+            return annotate_if_failed(fallback, device_label=config.device_label)
+        if reveal:
+            audit_event("esim.info", "revealed", {}, config.audit_path)
+        parsed = _parse_chip_info(data, reveal=reveal)
+        parsed["ok"] = True
+        return parsed
+
+    return run_for_config(
+        config, _body, job_name="esim.info", timeout=_LPAC_LOCK_TIMEOUT, flock_timeout=_LPAC_LOCK_TIMEOUT
+    )
 
 
 def esim_list(config: Optional[Config] = None, *, reveal: bool = False) -> dict:
     config = config or Config()
-    result = _run_lpac(config, _lpac_args(config, "list"))
-    data, fallback = _structured_or_fallback(result, list)
-    if fallback is not None:
-        return fallback
-    if reveal:
-        audit_event("esim.list", "revealed", {"count": len(data)}, config.audit_path)
-    return {"ok": True, "profiles": _parse_profile_list(data, reveal=reveal)}
+
+    def _body() -> dict:
+        result = _run_lpac(config, _lpac_args(config, "list"))
+        data, fallback = _structured_or_fallback(result, list)
+        if fallback is not None:
+            return annotate_if_failed(fallback, device_label=config.device_label)
+        if reveal:
+            audit_event("esim.list", "revealed", {"count": len(data)}, config.audit_path)
+        return {"ok": True, "profiles": _parse_profile_list(data, reveal=reveal)}
+
+    return run_for_config(
+        config, _body, job_name="esim.list", timeout=_LPAC_LOCK_TIMEOUT, flock_timeout=_LPAC_LOCK_TIMEOUT
+    )
 
 
 def _list_profiles_raw(config: Config) -> Optional[list]:
@@ -337,29 +351,43 @@ def esim_switch(iccid: str, config: Optional[Config] = None, *, confirm: bool = 
     _ensure_vohive_not_active()
     config = config or Config()
 
-    # The list/enable/notify/verify sequence is one eUICC transaction.
-    with device_lock(lock_key_for_config(config), timeout=_LPAC_LOCK_TIMEOUT):
+    def _body() -> dict:
+        # One eUICC transaction under the device job (P3 queue + flock).
         profiles = _list_profiles_raw(config)
         if profiles is None:
-            return {"ok": False, "error": "could not read current profile list"}
+            return annotate_if_failed(
+                {"ok": False, "error": "could not read current profile list"},
+                device_label=config.device_label,
+            )
 
         target = next((p for p in profiles if p.get("iccid") == iccid), None)
         if target is None:
             return {"ok": False, "error": f"iccid {mask_identifier(iccid)} not found on this eUICC"}
 
         if target.get("profileState") == "enabled":
-            return {"ok": True, "disabled": None, "enabled": mask_identifier(iccid), "note": "already enabled", "verified": True}
+            return {
+                "ok": True,
+                "disabled": None,
+                "enabled": mask_identifier(iccid),
+                "note": "already enabled",
+                "verified": True,
+            }
 
         enable_result, enable_attempts = _enable_profile_with_compatibility(config, target)
+        enable_result = annotate_if_failed(enable_result, device_label=config.device_label)
         notification_result = _process_notifications_if_enabled(config) if enable_result.get("ok") else None
         verified_profiles = _list_profiles_raw(config) if enable_result.get("ok") else None
-        verified = any(p.get("iccid") == iccid and p.get("profileState") == "enabled" for p in (verified_profiles or []))
+        verified = any(
+            p.get("iccid") == iccid and p.get("profileState") == "enabled" for p in (verified_profiles or [])
+        )
         previous = next((p for p in profiles if p.get("profileState") == "enabled"), None)
         transitioned = bool(enable_result.get("ok")) and verified
 
-        return {
+        out = {
             "ok": transitioned,
-            "disabled": mask_identifier(previous["iccid"]) if transitioned and previous and previous.get("iccid") != iccid else None,
+            "disabled": mask_identifier(previous["iccid"])
+            if transitioned and previous and previous.get("iccid") != iccid
+            else None,
             "previously_enabled": mask_identifier(previous["iccid"]) if previous else None,
             "enabled": mask_identifier(iccid) if enable_result.get("ok") else None,
             "verified": verified,
@@ -368,6 +396,17 @@ def esim_switch(iccid: str, config: Optional[Config] = None, *, confirm: bool = 
             "enable_result": enable_result,
             "enable_attempts": enable_attempts,
         }
+        if not transitioned:
+            out = annotate_if_failed(out, device_label=config.device_label)
+            # Prefer enable_result recovery if the outer envelope had no stderr blob
+            if not out.get("recovery") and isinstance(enable_result, dict) and enable_result.get("recovery"):
+                out["recovery"] = enable_result["recovery"]
+                out["error_type"] = enable_result.get("error_type") or out.get("error_type")
+        return out
+
+    return run_for_config(
+        config, _body, job_name="esim.switch", timeout=_LPAC_LOCK_TIMEOUT, flock_timeout=_LPAC_LOCK_TIMEOUT
+    )
 
 
 def esim_download(
@@ -381,34 +420,49 @@ def esim_download(
     _ensure_vohive_not_active()
     config = config or Config()
     args = _lpac_args(config, "download", activation_code=activation_code)
-    with device_lock(lock_key_for_config(config), timeout=_LPAC_LOCK_TIMEOUT):
+
+    def _body() -> dict:
         if on_progress:
             result = _run_lpac_streaming(config, args, on_line=on_progress).to_dict(redact=True)
         else:
             result = _lpac(config, args)
         result["notification_result"] = _process_notifications_if_enabled(config)
-    result["activation_code"] = "REDACTED"
-    return result
+        result["activation_code"] = "REDACTED"
+        return annotate_if_failed(result, device_label=config.device_label)
+
+    return run_for_config(
+        config, _body, job_name="esim.download", timeout=_LPAC_LOCK_TIMEOUT, flock_timeout=_LPAC_LOCK_TIMEOUT
+    )
 
 
 def esim_enable(iccid: str, config: Optional[Config] = None, *, confirm: bool = False) -> dict:
     require_confirm(confirm, "eSIM enable")
     _ensure_vohive_not_active()
     config = config or Config()
-    with device_lock(lock_key_for_config(config), timeout=_LPAC_LOCK_TIMEOUT):
+
+    def _body() -> dict:
         result = _lpac(config, _lpac_args(config, "enable", iccid=iccid))
         result["notification_result"] = _process_notifications_if_enabled(config)
-    return result
+        return annotate_if_failed(result, device_label=config.device_label)
+
+    return run_for_config(
+        config, _body, job_name="esim.enable", timeout=_LPAC_LOCK_TIMEOUT, flock_timeout=_LPAC_LOCK_TIMEOUT
+    )
 
 
 def esim_disable(iccid: str, config: Optional[Config] = None, *, confirm: bool = False) -> dict:
     require_confirm(confirm, "eSIM disable")
     _ensure_vohive_not_active()
     config = config or Config()
-    with device_lock(lock_key_for_config(config), timeout=_LPAC_LOCK_TIMEOUT):
+
+    def _body() -> dict:
         result = _lpac(config, _lpac_args(config, "disable", iccid=iccid))
         result["notification_result"] = _process_notifications_if_enabled(config)
-    return result
+        return annotate_if_failed(result, device_label=config.device_label)
+
+    return run_for_config(
+        config, _body, job_name="esim.disable", timeout=_LPAC_LOCK_TIMEOUT, flock_timeout=_LPAC_LOCK_TIMEOUT
+    )
 
 
 def esim_delete(iccid: str, config: Optional[Config] = None, *, confirm: bool = False, force: bool = False) -> dict:
@@ -417,7 +471,12 @@ def esim_delete(iccid: str, config: Optional[Config] = None, *, confirm: bool = 
         raise SafetyError("eSIM delete requires --force in addition to --confirm")
     _ensure_vohive_not_active()
     config = config or Config()
-    with device_lock(lock_key_for_config(config), timeout=_LPAC_LOCK_TIMEOUT):
+
+    def _body() -> dict:
         result = _lpac(config, _lpac_args(config, "delete", iccid=iccid))
         result["notification_result"] = _process_notifications_if_enabled(config)
-    return result
+        return annotate_if_failed(result, device_label=config.device_label)
+
+    return run_for_config(
+        config, _body, job_name="esim.delete", timeout=_LPAC_LOCK_TIMEOUT, flock_timeout=_LPAC_LOCK_TIMEOUT
+    )

@@ -8,7 +8,7 @@ from typing import Dict, List, Optional
 from . import sms_store
 from .config import Config
 from .device import find_responsive_at_port, open_at_serial, read_serial_until, run_at
-from .device_lock import device_lock, lock_key_for_config
+from .device_jobs import run_for_config
 from .gsm_pdu import DecodedPdu, build_submit_pdus, decode_deliver_pdu
 from .security import SafetyError, audit_event, ensure_allowlisted_number, mask_identifier, require_confirm
 
@@ -113,17 +113,15 @@ def _group_and_decode(entries: List[Dict]) -> List[Dict]:
 
 def sms_sync(config: Optional[Config] = None, *, skip_if_busy: bool = False) -> dict:
     """Pull messages off the modem, persist them to the local store, and
-    clear modem storage so it never fills up. Safe to call repeatedly."""
+    clear modem storage so it never fills up. Safe to call repeatedly.
+
+    Uses the per-device job gate (P3): background callers pass
+    ``skip_if_busy=True`` so interactive eSIM/CFUN jobs are never blocked
+    by a sync tick, and sync skips cleanly when the device is busy.
+    """
     config = config or Config()
-    lock_key = lock_key_for_config(config)
-    try:
-        lock_context = device_lock(lock_key, timeout=0 if skip_if_busy else 20)
-        lock_context.__enter__()
-    except SafetyError:
-        if skip_if_busy:
-            return {"ok": True, "skipped": True, "reason": "device_busy", "retryable": True}
-        raise
-    try:
+
+    def _body() -> dict:
         at_port = find_responsive_at_port(config)
         if not at_port:
             return {"ok": False, "error": "no AT port found"}
@@ -134,7 +132,13 @@ def sms_sync(config: Optional[Config] = None, *, skip_if_busy: bool = False) -> 
         except OSError as exc:
             return {"ok": False, "error": f"failed to open {at_port}: {exc}"}
         if "Permission denied" in raw:
-            return {"ok": False, "error": f"permission denied opening {at_port}; run as root or add the user to the modem device group"}
+            return {
+                "ok": False,
+                "error": (
+                    f"permission denied opening {at_port}; run as root or add the user "
+                    "to the modem device group"
+                ),
+            }
 
         entries = _parse_cmgl_pdu_response(raw)
         ready = _group_and_decode(entries)
@@ -155,9 +159,20 @@ def sms_sync(config: Optional[Config] = None, *, skip_if_busy: bool = False) -> 
                 run_at(at_port, f"AT+CMGD={index}", timeout=5)
             ingested += 1
 
-        return {"ok": True, "ingested": ingested, "pending_on_modem": len(entries) - sum(len(i["indexes"]) for i in ready)}
-    finally:
-        lock_context.__exit__(None, None, None)
+        return {
+            "ok": True,
+            "ingested": ingested,
+            "pending_on_modem": len(entries) - sum(len(i["indexes"]) for i in ready),
+        }
+
+    return run_for_config(
+        config,
+        _body,
+        job_name="sms.sync",
+        timeout=20.0,
+        skip_if_busy=skip_if_busy,
+        flock_timeout=0.0 if skip_if_busy else 20.0,
+    )
 
 
 def list_sms(
@@ -227,7 +242,8 @@ def send_sms(number: str, text: str, config: Optional[Config] = None, *, confirm
 
     masked_number = mask_identifier(number)
     pdus = build_submit_pdus(number, text)
-    with device_lock(lock_key_for_config(config)):
+
+    def _body() -> dict:
         at_port = find_responsive_at_port(config)
         if not at_port:
             raise SafetyError("no AT port found; cannot send SMS")
@@ -239,12 +255,23 @@ def send_sms(number: str, text: str, config: Optional[Config] = None, *, confirm
                 raw = _send_pdu_at(at_port, pdu_hex, tpdu_len)
                 if not (re.search(r"\+CMGS:\s*\d+", raw) and "ERROR" not in raw):
                     audit_event("sms.send", "failed", {"number": masked_number}, config.audit_path)
-                    sms_store.insert_outgoing(config.sms_db_path, number, text, "failed", part_count=len(pdus), device_label=config.device_label)
+                    sms_store.insert_outgoing(
+                        config.sms_db_path,
+                        number,
+                        text,
+                        "failed",
+                        part_count=len(pdus),
+                        device_label=config.device_label,
+                    )
                     return {"ok": False, "number": masked_number, "error": "modem did not confirm delivery"}
         except OSError as exc:
             audit_event("sms.send", "port_error", {"number": masked_number}, config.audit_path)
             return {"ok": False, "error": f"failed to open {at_port}: {exc}"}
 
         audit_event("sms.send", "sent", {"number": masked_number}, config.audit_path)
-        sms_store.insert_outgoing(config.sms_db_path, number, text, "sent", part_count=len(pdus), device_label=config.device_label)
+        sms_store.insert_outgoing(
+            config.sms_db_path, number, text, "sent", part_count=len(pdus), device_label=config.device_label
+        )
         return {"ok": True, "number": masked_number, "parts": len(pdus)}
+
+    return run_for_config(config, _body, job_name="sms.send", timeout=60.0, flock_timeout=60.0)

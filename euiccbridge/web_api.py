@@ -10,6 +10,7 @@ from .core.device import get_device_status, resolve_device_config
 from .core.device_topology import discover_devices
 from .core.doctor import run_doctor
 from .core.esim import esim_delete, esim_disable, esim_download, esim_enable, esim_info, esim_list, esim_switch
+from .core.modem import cfun_reset
 from .core.security import SafetyError
 from .core.sms import list_sms, send_sms, sms_sync
 
@@ -111,6 +112,9 @@ def create_app(config_path: Optional[str] = None, api_key: Optional[str] = None)
         interface: str
         url: str = "https://ifconfig.me"
 
+    class ModemCfunBody(BaseModel):
+        confirm: bool = False
+
     @app.get("/api/health")
     def health() -> dict:
         return {"ok": True, "service": "euiccbridge"}
@@ -201,6 +205,12 @@ def create_app(config_path: Optional[str] = None, api_key: Optional[str] = None)
     @app.post("/api/sms/allowlist/remove", dependencies=[Depends(require_api_key)])
     def api_remove_allowlist(body: AllowlistBody) -> dict:
         return remove_sms_allowlist_number(body.number)
+
+    @app.post("/api/modem/cfun-reset", dependencies=[Depends(require_api_key)])
+    def api_modem_cfun_reset(body: ModemCfunBody, device: str = "") -> dict:
+        # Manual recovery only -- never auto-invoked by eSIM failure paths.
+        # Soft-resets radio (AT+CFUN 0→1); causes a temporary cellular drop.
+        return cfun_reset(_resolved(device), confirm=body.confirm)
 
     return app
 

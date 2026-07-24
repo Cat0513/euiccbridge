@@ -77,7 +77,9 @@
     <h2>eSIM</h2>
     <div class="row">
       <label><input type="checkbox" id="esim-reveal" /> Reveal EID/ICCID</label>
+      <button id="esim-refresh-btn">Refresh</button>
     </div>
+    <div id="esim-recovery" class="result hidden"></div>
     <div id="esim-info">Loading...</div>
     <h3>Profiles</h3>
     <div id="esim-profiles">Loading...</div>
@@ -97,6 +99,17 @@
       <button id="doctor-btn">Run doctor</button>
     </div>
     <pre id="doctor-result" class="result"></pre>
+
+    <h3>Modem recovery (manual)</h3>
+    <p class="note">
+      Soft radio reset via <code>AT+CFUN=0</code> then <code>AT+CFUN=1</code>.
+      Use when eSIM fails with QMI Internal / voltage-mismatch style errors.
+      Causes a temporary cellular drop on the selected device. Never automatic.
+    </p>
+    <div class="form-row">
+      <button id="cfun-reset-btn" class="danger">CFUN radio reset</button>
+    </div>
+    <pre id="cfun-reset-result" class="result"></pre>
 
     <div class="form-row">
       <input id="diagnose-apn" type="text" placeholder="APN (optional)" />

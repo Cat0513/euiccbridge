@@ -230,23 +230,51 @@ async function addAllowlistNumber() {
 
 let esimReveal = false;
 
+function showRecoveryPanel(body) {
+  const el = document.getElementById("esim-recovery");
+  if (!el) return;
+  const recovery = body && body.recovery;
+  if (!recovery || recovery.suggested !== "cfun_reset") {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+  el.classList.remove("hidden");
+  el.innerHTML = `
+    <p><b>Suggested recovery:</b> ${escapeHtml(recovery.hint || "CFUN radio reset")}</p>
+    <p class="note">CLI: <code>${escapeHtml(recovery.cli || "")}</code></p>
+    <button id="esim-cfun-btn" class="danger">Run CFUN radio reset now</button>
+  `;
+  const btn = document.getElementById("esim-cfun-btn");
+  if (btn) btn.addEventListener("click", () => runCfunReset("esim-recovery"));
+}
+
 async function renderEsim() {
   const infoEl = document.getElementById("esim-info");
   const profilesEl = document.getElementById("esim-profiles");
   infoEl.textContent = "Loading...";
   profilesEl.textContent = "Loading...";
+  showRecoveryPanel(null);
   try {
     const revealParam = esimReveal ? "reveal=true" : "reveal=false";
     const { body: info } = await api(withDevice(`/esim/info?${revealParam}`));
     infoEl.innerHTML = `<pre>${escapeHtml(JSON.stringify(info, null, 2))}</pre>`;
+    if (info && info.ok === false) showRecoveryPanel(info);
 
     const { body: list } = await api(withDevice(`/esim/profiles?${revealParam}`));
+    if (list && list.ok === false) {
+      showRecoveryPanel(list);
+      profilesEl.innerHTML = `<pre>${escapeHtml(JSON.stringify(list, null, 2))}</pre>`;
+      return;
+    }
     const profiles = list.profiles || [];
     profilesEl.innerHTML = profiles.length
       ? profiles
           .map(
             (p) => `<div class="esim-row">
-        <div><b>${escapeHtml(p.iccid || "")}</b> ${p.enabled ? "(enabled)" : ""} ${escapeHtml(p.provider_name || "")}</div>
+        <div><b>${escapeHtml(p.iccid || "")}</b> ${
+              (p.state === "enabled" || p.enabled) ? "(enabled)" : ""
+            } ${escapeHtml(p.provider || p.provider_name || "")}</div>
         <div class="esim-actions">
           <button data-action="enable" data-iccid="${escapeHtml(p.iccid)}">Enable</button>
           <button data-action="disable" data-iccid="${escapeHtml(p.iccid)}">Disable</button>
@@ -277,6 +305,7 @@ async function onEsimAction(ev) {
     body.force = true;
   }
   const { body: result } = await post(withDevice(`/esim/${action}`), body);
+  if (result && result.ok === false) showRecoveryPanel(result);
   alert(JSON.stringify(result));
   renderEsim();
 }
@@ -288,6 +317,7 @@ async function downloadEsim() {
   resultEl.textContent = "Downloading -- this can take several minutes, please wait...";
   const { body } = await post(withDevice("/esim/download"), { activation_code: code, confirm: true });
   resultEl.textContent = JSON.stringify(body);
+  if (body && body.ok === false) showRecoveryPanel(body);
   if (body.ok) {
     document.getElementById("esim-activation-code").value = "";
     renderEsim();
@@ -323,6 +353,30 @@ async function runConnectivityTest() {
   el.textContent = "Testing...";
   const { body } = await post("/data/test-connectivity", { interface: iface });
   el.textContent = JSON.stringify(body, null, 2);
+}
+
+async function runCfunReset(resultElId) {
+  const elId = resultElId || "cfun-reset-result";
+  const el = document.getElementById(elId);
+  if (
+    !confirm(
+      "Soft-reset radio (AT+CFUN 0→1) on the selected device?\n\nThis drops cellular briefly. Only use when eSIM hits QMI Internal / voltage-mismatch style errors."
+    )
+  ) {
+    return;
+  }
+  if (el) el.textContent = "Running CFUN reset...";
+  try {
+    const { body } = await post(withDevice("/modem/cfun-reset"), { confirm: true });
+    if (el) el.textContent = JSON.stringify(body, null, 2);
+    else alert(JSON.stringify(body));
+    if (body && body.ok && currentTab() === "esim") {
+      setTimeout(renderEsim, 2000);
+    }
+  } catch (err) {
+    if (el) el.textContent = `Error: ${err.message}`;
+    else alert(err.message);
+  }
 }
 
 function renderDiagnostics() {
@@ -369,8 +423,10 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("allowlist-add-btn").addEventListener("click", addAllowlistNumber);
   document.getElementById("esim-reveal").addEventListener("change", toggleEsimReveal);
   document.getElementById("esim-download-btn").addEventListener("click", downloadEsim);
+  document.getElementById("esim-refresh-btn").addEventListener("click", renderEsim);
   document.getElementById("doctor-btn").addEventListener("click", runDoctor);
   document.getElementById("diagnose-btn").addEventListener("click", runDataDiagnose);
   document.getElementById("connectivity-btn").addEventListener("click", runConnectivityTest);
+  document.getElementById("cfun-reset-btn").addEventListener("click", () => runCfunReset("cfun-reset-result"));
   boot();
 });

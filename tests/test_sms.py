@@ -234,7 +234,11 @@ class SmsSyncConcurrencyTests(unittest.TestCase):
             fcntl.flock(holder_fd, fcntl.LOCK_UN)
             os.close(holder_fd)
 
-        self.assertEqual(result, {"ok": True, "skipped": True, "reason": "device_busy", "retryable": True})
+        self.assertTrue(result.get("ok"))
+        self.assertTrue(result.get("skipped"))
+        self.assertEqual(result.get("reason"), "device_busy")
+        self.assertTrue(result.get("retryable"))
+        self.assertEqual(result.get("job"), "sms.sync")
 
 
 class ListSmsTests(unittest.TestCase):

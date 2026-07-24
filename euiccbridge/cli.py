@@ -11,6 +11,7 @@ from .core.device import get_device_status, resolve_device_config
 from .core.device_topology import discover_devices
 from .core.doctor import run_doctor
 from .core.esim import esim_delete, esim_disable, esim_download, esim_enable, esim_info, esim_list, esim_switch
+from .core.modem import cfun_reset
 from .core.security import SafetyError
 from .core.sms import list_sms, send_sms, sms_sync
 
@@ -106,6 +107,15 @@ def build_parser() -> argparse.ArgumentParser:
     test.add_argument("--interface", required=True)
     test.add_argument("--url", default="https://ifconfig.me")
     test.add_argument("--json", action="store_true")
+
+    modem = sub.add_parser("modem", help="modem recovery helpers (manual only)")
+    modem_sub = modem.add_subparsers(dest="command", required=True)
+    cfun = modem_sub.add_parser(
+        "cfun-reset",
+        help="AT+CFUN=0 then AT+CFUN=1 soft radio reset (temporary cellular drop; user-initiated only)",
+    )
+    cfun.add_argument("--confirm", action="store_true")
+    cfun.add_argument("--json", action="store_true")
     return parser
 
 
@@ -167,6 +177,9 @@ def main(argv: list[str] | None = None) -> int:
                 return print_result(diagnose_data_connection(config, args.apn), args.json)
             if args.command == "test":
                 return print_result(test_interface_connectivity(args.interface, args.url), args.json)
+        if args.area == "modem":
+            if args.command == "cfun-reset":
+                return print_result(cfun_reset(config, confirm=args.confirm), args.json)
     except SafetyError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2

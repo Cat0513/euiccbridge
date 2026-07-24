@@ -165,6 +165,21 @@ class WriteEndpointWiringTests(WebApiTestCase):
             self.client.post("/api/sms/sync", headers=self.auth)
         mock_fn.assert_called_once_with("resolved-config-sentinel", skip_if_busy=True)
 
+    def test_modem_cfun_reset(self):
+        with patch("euiccbridge.web_api.cfun_reset", return_value={"ok": True}) as mock_fn:
+            self.client.post(
+                "/api/modem/cfun-reset?device=2-1.2.3",
+                json={"confirm": True},
+                headers=self.auth,
+            )
+        mock_fn.assert_called_once_with("resolved-config-sentinel", confirm=True)
+        self.mock_resolve.assert_called_with("base-config-sentinel", "2-1.2.3")
+
+    def test_modem_cfun_reset_confirm_defaults_false(self):
+        with patch("euiccbridge.web_api.cfun_reset", return_value={"ok": False}) as mock_fn:
+            self.client.post("/api/modem/cfun-reset", json={}, headers=self.auth)
+        mock_fn.assert_called_once_with("resolved-config-sentinel", confirm=False)
+
     def test_esim_enable_forwards_iccid_and_confirm(self):
         with patch("euiccbridge.web_api.esim_enable", return_value={"ok": True}) as mock_fn:
             self.client.post("/api/esim/enable", json={"iccid": "89999", "confirm": True}, headers=self.auth)
